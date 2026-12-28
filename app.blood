@@ -21,11 +21,14 @@ const CLOCK_EVERY_NS: u64 = 15_000_000_000u64
 const MESSAGE_NS: u64 = 3_000_000_000u64
 const SETTINGS_EVERY_NS: u64 = 1_000_000_000u64
 const SAVE_EVERY_NS: u64 = 1_000_000_000u64
+const APPEARANCE_EVERY_NS: u64 = 3_000_000_000u64
 const SECRET_NS: u64 = 45_000_000_000u64
+const PART_TIMEOUT_NS: u64 = 2_000_000_000u64
 const MACRO_TIMEOUT_NS: u64 = 120_000_000_000u64
 // Line editors such as ble.sh turn a Return that arrives with other input into a new line.
 const ENTER_AFTER_NS: u64 = 100_000_000u64
 const HOLD_NS: u64 = 1_000_000_000u64
+const FLASH_NS: u64 = 400_000_000u64
 const FONT_DEFAULT: f32 = 14.0
 
 pub struct App {
@@ -68,6 +71,7 @@ pub struct App {
     pub branch_dir: str = ""
     pub clock: str = ""
     pub clock_next: u64 = 0u64
+    pub part_runs: Vec<PartRun> = []
     /// A short note such as "3 lines copied", shown in the status bar until `message_until`.
     pub message: str = ""
     pub message_until: u64 = 0u64
@@ -77,6 +81,8 @@ pub struct App {
     pub settings_checked: u64 = 0u64
     /// The theme picked in the theme menu, for `run` to write to the settings file.
     pub chosen_theme: str = ""
+    pub system_dark: bool = true
+    pub appearance_checked: u64 = 0u64
     pub saved_json: str = ""
     pub saved_checked: u64 = 0u64
     pub restore_file: str = ""
@@ -91,6 +97,9 @@ pub struct App {
     /// An action that runs once its keys have been held for a second, and when.
     pub hold: str = ""
     pub hold_at: u64 = 0u64
+    /// The terminal whose copied output is lit, and when the light goes out.
+    pub flash_id: u64 = 0u64
+    pub flash_until: u64 = 0u64
     /// The window's size when it opens, from the last session.
     pub open_w: f32 = 960.0
     pub open_h: f32 = 600.0
@@ -153,6 +162,8 @@ pub fn run(opts: Options) -> u8 needs {
         app.theme = t.clone()
         app.theme_name = "Vamp Dark"
     }
+    app.system_dark = system_dark(mac)
+    app.appearance_checked = std.sys.Clock.now()
     app.settings_file = settings_path()
     app.settings_stamp = modified(app.settings_file)
     apply_settings(mut app, load_settings(app.settings_file), std.sys.Clock.now())
@@ -193,6 +204,9 @@ pub fn run(opts: Options) -> u8 needs {
                 changed = true
             }
             keep_saved(mut app, false)
+            if watch_appearance(mut app) {
+                changed = true
+            }
         }
         if !keys_pressed && std.sys.Clock.now() - started > KEYS_AFTER_NS {
             keys_pressed = true
@@ -208,6 +222,9 @@ pub fn run(opts: Options) -> u8 needs {
             }
         }
         if refresh_status(mut app) {
+            changed = true
+        }
+        if run_parts(mut app) {
             changed = true
         }
         if app.fill is .Some(kind) {
@@ -378,6 +395,9 @@ fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if app.status_bar && app.clock_next > 0 {
         sh.at("clock", app.clock_next, .Tick)
     }
+    if app.status_bar && next_due(app.settings.status_parts.view_of(), app.part_runs.view_of()) > 0 {
+        sh.at("parts", next_due(app.settings.status_parts.view_of(), app.part_runs.view_of()), .Tick)
+    }
     if app.message_until > 0 {
         sh.at("message", app.message_until, .Tick)
     }
@@ -389,6 +409,9 @@ fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     }
     if !app.hold.is_empty() {
         sh.at("hold", app.hold_at, .Tick)
+    }
+    if app.flash_until > 0 {
+        sh.at("flash", app.flash_until, .Tick)
     }
 }
 
@@ -435,6 +458,49 @@ fn refresh_status(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
     changed
 }
 
+/// Runs the command parts that are due, in the folder of the terminal in front, with the user's shell.
+/// Waits for them, but for no longer than `PART_TIMEOUT_NS`. Returns whether the bar changed.
+fn run_parts(mut app: App) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !app.status_bar { return false }
+    let cwd = match front_index(app) {
+        .Some(i) => app.terms[i].cwd.clone()
+        .None => app.home.clone()
+    }
+    let now = std.sys.Clock.now()
+    let due = due_commands(app.settings.status_parts.view_of(), cwd, app.part_runs.view_of(), now)
+    if due.is_empty() { return false }
+    let batch: Vec<std.sys.Command> = []
+    for command in due {
+        let c = std.sys.command(std.sys.Env.var("SHELL") ?? "/bin/sh")
+        c.args.push("-lc")
+        c.args.push(command.clone())
+        c.cwd = cwd.clone()
+        c.timeout_ns = PART_TIMEOUT_NS
+        batch.push(c)
+    }
+    let outs = std.sys.run_capture_batch(batch, 4u64) catch { _ => [] }
+    let changed = false
+    let after = std.sys.Clock.now()
+    for i in 0..due.len() {
+        let text = match outs.get_view(i) {
+            .Some(o) => first_line(std.text.from_utf8_lossy(o.stdout.view_of()), o.status is .Code { code: 0u8 } && !o.timed_out)
+            .None => ""
+        }
+        let every = 30u64
+        for p in app.settings.status_parts {
+            if p.command == due[i] { every = std.num.max(p.every, 1u64) }
+        }
+        let before = app.part_runs.len()
+        let old = ""
+        for r in app.part_runs {
+            if r.command == due[i] { old = r.text.clone() }
+        }
+        record_run(mut app.part_runs, due[i].clone(), cwd.clone(), text.clone(), after + every * 1_000_000_000u64)
+        if text != old || app.part_runs.len() != before { changed = true }
+    }
+    changed
+}
+
 fn draw(_id: ui.app.Main, app: App, mut v: ui.View<Msg>) {
     let l = app.look
     let root = v.style(ui.Style { bg: .Some(l.bg) })
@@ -474,27 +540,41 @@ fn draw_status(app: App, mut v: ui.View<Msg>) {
     let bar = v.style(ui.Style { bg: .Some(l.side), pad: ui.Insets.xy(12.0, 0.0) })
     let text = label_style(mut v, l.text, 12.0, ui.FACE_MEDIUM)
     let quiet = label_style(mut v, l.quiet, 12.0, ui.FACE_REGULAR)
+    let bad = label_style(mut v, project_colour(0), 12.0, ui.FACE_MEDIUM)
+    let facts = status_facts(app)
     v.row("status", ui.Box { w: .Fill, h: .Fixed(STATUS_H), align: .Center, gap: 14.0, style: bar }) { mut v =>
-        if app.ws.project() is .Some(p) {
-            let dot = v.style(ui.Style { bg: .Some(project_colour(p.colour)), radius: 3.0 })
-            v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot })
-            let term = match front_index(app) {
-                .Some(i) => app.terms[i].label(app.home)
-                .None => ""
+        let at = 0u64
+        for piece in status_pieces(app.settings.status_parts.view_of(), facts, app.part_runs.view_of()) {
+            at += 1u64
+            match piece {
+                .Space => v.spacer("space-${at}", .Fill, .Fixed(0.0))
+                .Text { id, text: shown, tone } => {
+                    if id == "terminal" && app.ws.project() is .Some(p) {
+                        let dot = v.style(ui.Style { bg: .Some(project_colour(p.colour)), radius: 3.0 })
+                        v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot })
+                    }
+                    v.text("${id}-${at}", shown, match tone { .Plain => text, .Quiet => quiet, .Bad => bad })
+                }
             }
-            v.text("where", "${p.name}  ›  ${term}", text)
         }
-        if !app.branch.is_empty() {
-            v.text("branch", "⎇ ${app.branch}", quiet)
-        }
-        v.spacer("space", .Fill, .Fixed(0.0))
-        if !app.message.is_empty() {
-            v.text("message", app.message, text)
-        } else {
-            v.text("keys", hints(app), quiet)
-        }
-        v.text("clock", app.clock, quiet)
     }
+}
+
+fn status_facts(app: App) -> Facts {
+    let facts = Facts {
+        project: match app.ws.project() { .Some(p) => p.name.clone(), .None => "" },
+        branch: app.branch.clone(),
+        time: app.clock.clone(),
+        hints: hints(app),
+        message: app.message.clone(),
+    }
+    if front_index(app) is .Some(i) {
+        facts.terminal = app.terms[i].label(app.home)
+        facts.folder = folder_text(app.terms[i].cwd, app.home)
+        facts.host = app.terms[i].host.clone()
+        facts.result = app.terms[i].commands.last_status()
+    }
+    facts
 }
 
 fn hints(app: App) -> str {
@@ -628,13 +708,26 @@ fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
     let l = app.look
     let w = side_width(app)
     let side = v.style(ui.Style { bg: .Some(l.side), pad: ui.Insets.xy(6.0, 10.0) })
+    let anim = app.settings.animations
     let row = v.style(ui.Style {
         pad: ui.Insets.xy(8.0, 6.0),
         radius: 6.0,
+        animate: anim,
+        fade_enter: anim,
+        fade_exit: anim,
+        enter_dy: if anim { -8.0 } else { 0.0 },
         hover_bg: .Some(l.row_hover),
         pressed_bg: .Some(l.row_on),
     })
-    let row_on = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 6.0, bg: .Some(l.row_on) })
+    let row_on = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 6.0),
+        radius: 6.0,
+        bg: .Some(l.row_on),
+        animate: anim,
+        fade_enter: anim,
+        fade_exit: anim,
+        enter_dy: if anim { -8.0 } else { 0.0 },
+    })
     let name = label_style(mut v, l.text, 13.0, ui.FACE_MEDIUM)
     let project_name = label_style(mut v, l.quiet, 11.0, ui.FACE_SEMIBOLD)
     let quiet = label_style(mut v, l.quiet, 12.0, ui.FACE_REGULAR)
@@ -674,7 +767,7 @@ fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
                     let t = app.terms[ti]
                     let on = front == .Some(id)
                     let a = if t.ended { Activity.Ended } else { t.watch.activity }
-                    v.row_ix(ri, ui.Box { align: .Center, gap: 8.0, style: if on { row_on } else { row } }) { mut v =>
+                    v.row(term_key(id), ui.Box { align: .Center, gap: 8.0, style: if on { row_on } else { row } }) { mut v =>
                         v.on_click(.Pick(r))
                         v.text("n", "${index + 1u64}", quiet)
                         if !app.compact {
@@ -714,6 +807,14 @@ fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock
             resize_all(mut app, now)
         }
         .Tick => {
+            if app.flash_until > 0 && now >= app.flash_until {
+                app.flash_until = 0u64
+                if find(app, app.flash_id) is .Some(i) {
+                    app.terms[i].commands.clear(mut app.terms[i].pane.term)
+                    app.terms[i].pane.snap_dirty = true
+                    app.terms[i].pane.flush_snapshot()
+                }
+            }
             for i in 0..app.terms.len() {
                 app.terms[i].tick(now, mut app.out)
             }
@@ -971,8 +1072,15 @@ fn copy(mut app: App, with_command: bool, now: u64) {
         to_front(mut app, .Copy, now)
         return
     }
+    let id = t.id
+    let lit = app.settings.mark_commands && !t.commands.highlighted(t.pane.term)
     let text = t.commands.copy_text(t.pane.term, with_command)
     if !text.is_empty() {
+        if lit {
+            app.terms[i].commands.select_in(mut app.terms[i].pane, .Last, false)
+            app.flash_id = id
+            app.flash_until = now + FLASH_NS
+        }
         app.out.push(.Copy(move text))
     }
 }
@@ -1254,8 +1362,14 @@ fn terminal_items(app: App) -> Vec<Item> {
 
 fn host_items(app: App) -> Vec<Item> {
     let items: Vec<Item> = []
-    for h in app.hosts {
-        items.push(Item { label: h.name.clone(), detail: h.origin(), value: "host:${h.target}" })
+    for pass in 0..2 {
+        for h in app.hosts {
+            let marked = h.is_marked(app.settings.marked_hosts.view_of())
+            if marked == (pass == 0) {
+                let label = if marked { "\u{2605} ${h.name}" } else { h.name.clone() }
+                items.push(Item { label, detail: h.origin(), value: "host:${h.target}" })
+            }
+        }
     }
     items
 }
@@ -1495,6 +1609,7 @@ fn connect(mut app: App, target: str, now: u64) {
     new_terminal(mut app, .Some(line), now)
     if front_index(app) is .Some(i) {
         app.terms[i].name = target.clone()
+        app.terms[i].host = ssh_host(target)
     }
 }
 
@@ -1543,6 +1658,15 @@ fn link_items(app: App) -> Vec<Item> {
                     seen.push(url.clone())
                     items.push(Item { label: url.clone(), value: "link:${url}" })
                 }
+            }
+        }
+        let mails = mail_links(lines[k])
+        let m = mails.len()
+        while m > 0 {
+            m -= 1u64
+            if !seen.contains(mails[m]) {
+                seen.push(mails[m].clone())
+                items.push(Item { label: mails[m].clone(), value: "link:${mails[m]}" })
             }
         }
     }
@@ -1636,7 +1760,7 @@ fn apply_settings(mut app: App, s: Settings, now: u64) {
     app.sidebar = s.show_projects
     app.compact = s.compact_projects
     app.side_w = std.f32.clamp(s.project_width.to_f32() * app.font_size, SIDE_MIN, SIDE_MAX)
-    let name = s.theme_name(true)
+    let name = s.theme_name(app.system_dark)
     if name != app.theme_name {
         set_theme(mut app, name, now)
     }
@@ -1652,6 +1776,29 @@ fn apply_settings(mut app: App, s: Settings, now: u64) {
     resize_all(mut app, now)
 }
 
+/// Asks the system for its light or dark mode every few seconds, and changes the theme when it flips under a `system` theme mode.
+fn watch_appearance(mut app: App) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < app.appearance_checked + APPEARANCE_EVERY_NS {
+        return false
+    }
+    app.appearance_checked = now
+    let dark = system_dark(app.mac)
+    if dark == app.system_dark {
+        return false
+    }
+    app.system_dark = dark
+    let name = app.settings.theme_name(dark)
+    if name == app.theme_name {
+        return false
+    }
+    set_theme(mut app, name, now)
+    for i in 0..app.terms.len() {
+        dress(app.settings, mut app.terms[i], now)
+    }
+    true
+}
+
 /// Reloads the settings when their file changes, and writes back a theme picked from the menu.
 fn watch_settings(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
@@ -1665,7 +1812,7 @@ fn watch_settings(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
         app.out.push(.Open("file://${app.settings_file}"))
     }
     if !app.chosen_theme.is_empty() {
-        write_theme(app.settings_file, app.chosen_theme, true) catch { _ => {} }
+        write_theme(app.settings_file, app.chosen_theme, app.system_dark) catch { _ => {} }
         app.chosen_theme = ""
         app.settings_stamp = modified(app.settings_file)
     }

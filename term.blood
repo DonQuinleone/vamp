@@ -10,6 +10,8 @@ pub struct Term {
     pub cwd: str = ""
     pub ended: bool = false
     pub name: str = ""
+    /// Where an SSH connection made through Vamp goes.
+    pub host: str = ""
     pub command: Option<str> = .None
     pub watch: Watch = Watch.new(.Shell, true)
     pub busy: bool = false
