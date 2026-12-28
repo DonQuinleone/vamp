@@ -1,0 +1,14 @@
+namespace vamp
+
+test "macOS is dark only when the style reads Dark" {
+    assert mac_is_dark(true, "Dark\n")
+    assert !mac_is_dark(false, "")
+    assert !mac_is_dark(true, "Light\n")
+}
+
+test "GNOME colour scheme is read from its quoted value" {
+    assert gnome_is_dark("'prefer-dark'\n") == .Some(true)
+    assert gnome_is_dark("'prefer-light'\n") == .Some(false)
+    assert gnome_is_dark("'default'\n") == .Some(false)
+    assert gnome_is_dark("") is .None
+}

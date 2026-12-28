@@ -90,6 +90,8 @@ Settings live in `~/.config/vamp/settings.json`, or under `$XDG_CONFIG_HOME` if 
 }
 ```
 
+`theme` is `system`, `dark` or `light`. With `system`, Vamp follows the operating system's appearance, switching between `darkTheme` and `lightTheme` within a few seconds of the change. It asks macOS with `defaults` and GNOME with `gsettings`, and assumes dark where neither answers.
+
 `opens` chooses what comes back at start-up: `home` for one terminal, `projects` for the projects alone, `terminals` for projects with their terminals and splits, or `chosen` for the `startProjects` you list. A macro's `then` is `copy`, `secret`, `type`, `here` to run the command in this terminal, or `open` to run it in a new one.
 
 ## Development

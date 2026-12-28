@@ -21,6 +21,7 @@ const CLOCK_EVERY_NS: u64 = 15_000_000_000u64
 const MESSAGE_NS: u64 = 3_000_000_000u64
 const SETTINGS_EVERY_NS: u64 = 1_000_000_000u64
 const SAVE_EVERY_NS: u64 = 1_000_000_000u64
+const APPEARANCE_EVERY_NS: u64 = 3_000_000_000u64
 const SECRET_NS: u64 = 45_000_000_000u64
 const MACRO_TIMEOUT_NS: u64 = 120_000_000_000u64
 // Line editors such as ble.sh turn a Return that arrives with other input into a new line.
@@ -75,6 +76,8 @@ pub struct App {
     pub settings_checked: u64 = 0u64
     /// The theme picked in the theme menu, for `run` to write to the settings file.
     pub chosen_theme: str = ""
+    pub system_dark: bool = true
+    pub appearance_checked: u64 = 0u64
     pub saved_json: str = ""
     pub saved_checked: u64 = 0u64
     pub restore_file: str = ""
@@ -151,6 +154,8 @@ pub fn run(opts: Options) -> u8 needs {
         app.theme = t.clone()
         app.theme_name = "Vamp Dark"
     }
+    app.system_dark = system_dark(mac)
+    app.appearance_checked = std.sys.Clock.now()
     app.settings_file = settings_path()
     app.settings_stamp = modified(app.settings_file)
     apply_settings(mut app, load_settings(app.settings_file), std.sys.Clock.now())
@@ -191,6 +196,9 @@ pub fn run(opts: Options) -> u8 needs {
                 changed = true
             }
             keep_saved(mut app, false)
+            if watch_appearance(mut app) {
+                changed = true
+            }
         }
         if !keys_pressed && std.sys.Clock.now() - started > KEYS_AFTER_NS {
             keys_pressed = true
@@ -1635,7 +1643,7 @@ fn apply_settings(mut app: App, s: Settings, now: u64) {
     app.sidebar = s.show_projects
     app.compact = s.compact_projects
     app.side_w = std.f32.clamp(s.project_width.to_f32() * app.font_size, SIDE_MIN, SIDE_MAX)
-    let name = s.theme_name(true)
+    let name = s.theme_name(app.system_dark)
     if name != app.theme_name {
         set_theme(mut app, name, now)
     }
@@ -1651,6 +1659,29 @@ fn apply_settings(mut app: App, s: Settings, now: u64) {
     resize_all(mut app, now)
 }
 
+/// Asks the system for its light or dark mode every few seconds, and changes the theme when it flips under a `system` theme mode.
+fn watch_appearance(mut app: App) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < app.appearance_checked + APPEARANCE_EVERY_NS {
+        return false
+    }
+    app.appearance_checked = now
+    let dark = system_dark(app.mac)
+    if dark == app.system_dark {
+        return false
+    }
+    app.system_dark = dark
+    let name = app.settings.theme_name(dark)
+    if name == app.theme_name {
+        return false
+    }
+    set_theme(mut app, name, now)
+    for i in 0..app.terms.len() {
+        dress(app.settings, mut app.terms[i], now)
+    }
+    true
+}
+
 /// Reloads the settings when their file changes, and writes back a theme picked from the menu.
 fn watch_settings(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
@@ -1664,7 +1695,7 @@ fn watch_settings(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
         app.out.push(.Open("file://${app.settings_file}"))
     }
     if !app.chosen_theme.is_empty() {
-        write_theme(app.settings_file, app.chosen_theme, true) catch { _ => {} }
+        write_theme(app.settings_file, app.chosen_theme, app.system_dark) catch { _ => {} }
         app.chosen_theme = ""
         app.settings_stamp = modified(app.settings_file)
     }
