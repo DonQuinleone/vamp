@@ -1,0 +1,40 @@
+namespace vamp
+
+const DIR: str = "/home/u/.local/share/vamp/history"
+
+test "saved output loses trailing blank rows and ends in CRLF" {
+    assert history_bytes("ls\nindex.html  \n$\n\n\n") == std.bytes.of_str("ls\r\nindex.html\r\n$\r\n")
+    assert history_bytes("a\n\nb\n") == std.bytes.of_str("a\r\n\r\nb\r\n")
+    assert history_bytes("\n \n").is_empty()
+    assert history_bytes("").is_empty()
+}
+
+test "control characters in saved output are dropped" {
+    assert history_bytes("a\x1b[31mb\x07\n\u{9b}c\x7f\n") == std.bytes.of_str("a[31mb\r\nc\r\n")
+}
+
+test "a terminal's screen and scrollback come back as plain rows" {
+    let t = Term.new(1u64, ui.terminal.CellMetrics.default_mono(), 14.0, "/home/u", vt.GridSize { rows: 3, cols: 20 }, ui.terminal.Theme.dark())
+    let out: Vec<Out> = []
+    t.feed(std.bytes.of_str("\x1b[31mone\x1b[0m\r\ntwo\r\nthree\r\nfour\r\n$ "), 0u64, mut out)
+    assert t.history() == std.bytes.of_str("one\r\ntwo\r\nthree\r\nfour\r\n$\r\n")
+}
+
+test "output is written once, and removed with its terminal or when opens changes" {
+    provide { std.sys.MemFs } {
+        let k = Keeper {}
+        let t = Term.new(4u64, ui.terminal.CellMetrics.default_mono(), 14.0, "/home/u", vt.GridSize { rows: 3, cols: 20 }, ui.terminal.Theme.dark())
+        let out: Vec<Out> = []
+        t.feed(std.bytes.of_str("hello\r\n"), 0u64, mut out)
+        k.keep(DIR, true, [t.clone()], 1u64, true)
+        assert load_history(DIR, 4u64) == std.bytes.of_str("hello\r\n")
+        k.keep(DIR, true, [], 2u64, false)
+        assert load_history(DIR, 4u64) == std.bytes.of_str("hello\r\n")
+        k.keep(DIR, true, [], 31_000_000_000u64, false)
+        assert load_history(DIR, 4u64).is_empty()
+        k.keep(DIR, true, [t.clone()], 32_000_000_000u64, true)
+        assert !load_history(DIR, 4u64).is_empty()
+        k.keep(DIR, false, [t.clone()], 33_000_000_000u64, true)
+        assert load_history(DIR, 4u64).is_empty()
+    }
+}
