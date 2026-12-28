@@ -27,3 +27,74 @@ test "a worktree's .git file points at its own HEAD" {
         assert git_branch("/srv/wt") == .Some("topic")
     }
 }
+
+priv fn part(id: str) -> StatusPart { StatusPart { id: id.clone() } }
+
+test "the parts show in the order they are set, and empty ones are left out" {
+    let f = Facts { project: "Site", terminal: "zsh", branch: "main", time: "09:41", hints: "Find" }
+    let pieces = status_pieces([part("time"), part("space"), part("host"), part("branch"), part("terminal")], f, [])
+    assert pieces == [
+        .Text { id: "time", text: "09:41", tone: .Quiet },
+        .Space,
+        .Text { id: "branch", text: "⎇ main", tone: .Quiet },
+        .Text { id: "terminal", text: "Site  ›  zsh", tone: .Plain },
+    ]
+}
+
+test "a message takes the place of the hints" {
+    let f = Facts { hints: "Find", message: "Copied" }
+    assert status_pieces([part("hints")], f, []) == [.Text { id: "hints", text: "Copied", tone: .Plain }]
+    assert status_pieces([part("hints")], Facts { hints: "Find" }, []) == [.Text { id: "hints", text: "Find", tone: .Quiet }]
+}
+
+test "only a failed command shows a result" {
+    assert status_pieces([part("result")], Facts { result: .Some(1) }, []) == [.Text { id: "result", text: "✗ 1", tone: .Bad }]
+    assert status_pieces([part("result")], Facts { result: .Some(0) }, []).is_empty()
+    assert status_pieces([part("result")], Facts {}, []).is_empty()
+}
+
+test "a command part shows its first line, and nothing before it has run" {
+    let cmd = StatusPart { id: "command", name: "Battery", command: "battery-level", every: 60u64 }
+    let runs = [PartRun { command: "battery-level", cwd: "/srv", text: "87%", next: 5u64 }]
+    assert status_pieces([cmd.clone()], Facts {}, runs) == [.Text { id: "command-Battery", text: "87%", tone: .Quiet }]
+    assert status_pieces([cmd], Facts {}, []).is_empty()
+}
+
+test "the first line of the output is shown, and a failure shows nothing" {
+    assert first_line("\n  87%  \nsecond\n", true) == "87%"
+    assert first_line("87%\n", false) == ""
+    assert first_line("", true) == ""
+}
+
+test "the home folder is written as a tilde" {
+    assert folder_text("/home/ada", "/home/ada") == "~"
+    assert folder_text("/home/ada/site/src", "/home/ada") == "~/site/src"
+    assert folder_text("/srv/www", "/home/ada") == "/srv/www"
+    assert folder_text("/home/adam", "/home/ada") == "/home/adam"
+}
+
+test "the host of an ssh target is its destination" {
+    assert ssh_host("ada@example.com") == "ada@example.com"
+    assert ssh_host("-p 2222 -o \"ProxyJump=jump.example.com\" ada@example.com") == "ada@example.com"
+    assert ssh_host("") == ""
+}
+
+test "a command is due when it has not run in this folder or its time has come" {
+    let parts = [StatusPart { id: "command", name: "A", command: "a", every: 10u64 }, StatusPart { id: "command", name: "B", command: "a" }, part("time")]
+    let runs = [PartRun { command: "a", cwd: "/srv", text: "x", next: 100u64 }]
+    assert due_commands(parts, "/srv", runs, 50u64).is_empty()
+    assert due_commands(parts, "/srv", runs, 100u64) == ["a"]
+    assert due_commands(parts, "/home", runs, 50u64) == ["a"]
+    assert due_commands(parts, "/srv", [], 0u64) == ["a"]
+}
+
+test "a run replaces the last one of its command" {
+    let runs: Vec<PartRun> = []
+    record_run(mut runs, "a", "/srv", "1", 10u64)
+    record_run(mut runs, "b", "/srv", "2", 5u64)
+    record_run(mut runs, "a", "/srv", "3", 20u64)
+    assert runs.len() == 2
+    assert runs[0].text == "3"
+    assert next_due([StatusPart { id: "command", command: "a" }, StatusPart { id: "command", command: "b" }], runs.view_of()) == 5u64
+    assert next_due([part("time")], runs.view_of()) == 0u64
+}

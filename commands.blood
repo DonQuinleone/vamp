@@ -626,6 +626,18 @@ fn Commands.end_of(c: Commands, term: vt.Terminal, places: [Spot], i: u64) -> vt
     vt.AbsPoint.new(cursor.abs_row + 1, 0)
 }
 
+/// The exit status of the newest command that has finished, when the shell reported one.
+pub fn Commands.last_status(c: Commands) -> Option<i32> {
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        if c.entries[i].finished is .Some(_) {
+            return c.entries[i].status
+        }
+    }
+    .None
+}
+
 /// The commands, oldest first.
 pub fn Commands.list(c: Commands, term: vt.Terminal) -> Vec<Run> {
     let s = term.primary
