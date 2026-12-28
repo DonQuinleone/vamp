@@ -1,0 +1,437 @@
+namespace vamp
+
+const FILE: str = "/home/ada/.config/vamp/settings.json"
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+fn problem_mentions(s: Settings, word: str) -> bool {
+    for line in s.problems {
+        if line.contains(word) { return true }
+    }
+    false
+}
+
+fn writes(path: str, key: str, move value: std.json.Value) -> bool needs { std.sys.Fs } {
+    write_setting(path, key, value) catch { _ => return false }
+    true
+}
+
+fn text_of(root: std.json.Value, key: str) -> str {
+    if root.get_view(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+fn mod_p() -> Chord {
+    chord_of(ui.KeyIn.Char { ch: 'p' }, ui.Mods { cmd: true })
+}
+
+const GUIDE: str = """
+{
+  "font": "Hack Nerd Font",
+  "fontSize": 16,
+  "normalFontSize": 12,
+  "theme": "dark",
+  "darkTheme": "Dracula",
+  "lightTheme": "Atom One Light",
+  "transparency": 30,
+  "blur": false,
+  "cursor": "bar",
+  "cursorBlink": "on",
+  "cursorTrail": "long",
+  "keymap": "tmux",
+  "keepRunning": true,
+  "opens": "chosen",
+  "window": "maximised",
+  "startProjects": [{ "name": "Site", "colour": 2, "folder": "~/site" }],
+  "holdToQuit": false,
+  "holdToClose": false,
+  "animations": false,
+  "markCommands": false,
+  "hosts": [
+    { "from": "ssh-config" },
+    { "from": "ansible", "path": "~/ansible" },
+    { "from": "command", "name": "Racks", "command": "racks list --ssh" }
+  ],
+  "markedHosts": ["admin@web1.example.com", "Ansible · web"],
+  "showProjects": false,
+  "showStatusBar": false,
+  "compactProjects": true,
+  "projectWidth": 20.5,
+  "newestFirst": true,
+  "optionAsAlt": "left",
+  "statusParts": ["terminal", "space", { "name": "Battery", "command": "battery-level", "every": 60 }, "time"],
+  "macros": [{ "name": "Bank password", "command": "pass show bank", "then": "secret" }],
+  "tools": [{ "name": "My agent", "command": "my-agent --chat", "icon": "tool" }],
+  "tool": "My agent",
+  "keys": { "terminal": { "Mod+P": "search", "Mod+J": null, "F5": "macro:Bank password" } }
+}
+"""
+
+test "an empty object gives the defaults with no problems" {
+    let s = Settings.parse("{}")
+    assert s.problems.is_empty()
+    assert s.font.is_empty() && s.font_size == 14.0 && s.normal_font_size == 14.0
+    assert s.theme_mode == "system" && s.dark_theme == "Vamp Dark" && s.light_theme == "Vamp Light"
+    assert s.transparency == 0u64 && s.blur
+    assert s.cursor == "block" && s.cursor_blink == "program" && s.cursor_trail == "off"
+    assert s.keymap == "standard" && s.keys.is_empty()
+    assert !s.keep_running && s.opens == "projects" && s.window == "last"
+    assert s.hold_to_quit && s.hold_to_close && s.mark_commands
+    assert s.show_projects && s.show_status_bar && !s.compact_projects && s.project_width == 13.5
+    assert s.animations && !s.newest_first && s.option_as_alt == "none"
+    assert s.host_sources.is_empty() && s.marked_hosts.is_empty() && s.macros.is_empty() && s.tools.is_empty()
+    assert s.status_parts == [
+        StatusPart { id: "terminal" }, StatusPart { id: "branch" }, StatusPart { id: "space" },
+        StatusPart { id: "hints" }, StatusPart { id: "time" },
+    ]
+}
+
+test "a missing file, an empty file and a blank one mean the defaults" {
+    provide { std.sys.MemFs } {
+        assert load(FILE).problems.is_empty()
+        put(FILE, "")?
+        assert load(FILE).problems.is_empty()
+        put(FILE, "  \n")?
+        assert load(FILE).theme_mode == "system"
+    }
+}
+
+test "the default theme follows the system" {
+    let s = Settings.parse("{}")
+    assert s.theme_name(true) == "Vamp Dark"
+    assert s.theme_name(false) == "Vamp Light"
+    assert s.is_dark(true) && !s.is_dark(false)
+}
+
+test "a fixed mode ignores the system" {
+    let dark = Settings.parse("{ \"theme\": \"dark\" }")
+    let light = Settings.parse("{ \"theme\": \"light\" }")
+    assert dark.theme_name(false) == "Vamp Dark"
+    assert light.theme_name(true) == "Vamp Light"
+}
+
+test "every setting in the guide's example is read" {
+    let s = Settings.parse(GUIDE)
+    assert s.problems.is_empty()
+    assert s.font == "Hack Nerd Font" && s.font_size == 16.0 && s.normal_font_size == 12.0
+    assert s.theme_mode == "dark" && s.dark_theme == "Dracula" && s.light_theme == "Atom One Light"
+    assert s.transparency == 30u64 && !s.blur
+    assert s.cursor == "bar" && s.cursor_blink == "on" && s.cursor_trail == "long"
+    assert s.keymap == "tmux" && s.keep_running && s.opens == "chosen" && s.window == "maximised"
+    assert s.start_projects == [StartProject { name: "Site", colour: 2u64, folder: "~/site" }]
+    assert !s.hold_to_quit && !s.hold_to_close && !s.animations && !s.mark_commands
+    assert s.host_sources == [
+        hosts.Source.SshConfig,
+        hosts.Source.Ansible("~/ansible"),
+        hosts.Source.Command { name: "Racks", command: "racks list --ssh" },
+    ]
+    assert s.marked_hosts == ["admin@web1.example.com", "Ansible · web"]
+    assert !s.show_projects && !s.show_status_bar && s.compact_projects && s.project_width == 20.5
+    assert s.newest_first && s.option_as_alt == "left"
+    assert s.status_parts == [
+        StatusPart { id: "terminal" }, StatusPart { id: "space" },
+        StatusPart { id: "command", name: "Battery", command: "battery-level", every: 60u64 },
+        StatusPart { id: "time" },
+    ]
+    assert s.macros == [Macro { name: "Bank password", command: "pass show bank", then: "secret" }]
+    assert s.tools.len() == 1 && s.tools[0].name == "My agent" && s.tools[0].command == "my-agent --chat" && s.tools[0].icon == "tool"
+    assert s.tool == "My agent"
+    assert s.keys == [
+        KeyOverride { spec: "Mod+P", action: .Some("search") },
+        KeyOverride { spec: "Mod+J", action: .None },
+        KeyOverride { spec: "F5", action: .Some("macro:Bank password") },
+    ]
+}
+
+test "unknown keys are ignored" {
+    let s = Settings.parse("{ \"colours\": 3, \"keymap\": \"tmux\", \"keys\": { \"command\": { \"x\": \"copy\" } } }")
+    assert s.problems.is_empty()
+    assert s.keymap == "tmux" && s.keys.is_empty()
+}
+
+test "null counts as unset" {
+    let s = Settings.parse("{ \"font\": null, \"blur\": null, \"fontSize\": null }")
+    assert s.problems.is_empty() && s.blur && s.font_size == 14.0
+}
+
+test "wrong types keep the default and say so" {
+    let s = Settings.parse("{ \"font\": 3, \"blur\": \"yes\", \"fontSize\": \"big\", \"keepRunning\": 1, \"markedHosts\": \"web1\" }")
+    assert s.font.is_empty() && s.blur && s.font_size == 14.0 && !s.keep_running && s.marked_hosts.is_empty()
+    assert s.problems.len() == 5
+    assert problem_mentions(s, "fontSize") && problem_mentions(s, "markedHosts")
+}
+
+test "numbers out of range keep the default" {
+    let s = Settings.parse("{ \"fontSize\": 500, \"transparency\": 95, \"projectWidth\": 2 }")
+    assert s.font_size == 14.0 && s.transparency == 0u64 && s.project_width == 13.5
+    assert s.problems.len() == 3
+}
+
+test "numbers at the limits are kept" {
+    let s = Settings.parse("{ \"fontSize\": 6, \"transparency\": 90, \"projectWidth\": 40 }")
+    assert s.problems.is_empty()
+    assert s.font_size == 6.0 && s.transparency == 90u64 && s.project_width == 40.0
+}
+
+test "a choice that is not offered keeps the default" {
+    let s = Settings.parse("{ \"cursor\": \"beam\", \"cursorBlink\": \"yes\", \"cursorTrail\": \"huge\", \"theme\": \"auto\", \"opens\": \"nowhere\", \"window\": \"tiny\", \"optionAsAlt\": \"up\" }")
+    assert s.cursor == "block" && s.cursor_blink == "program" && s.cursor_trail == "off"
+    assert s.theme_mode == "system" && s.opens == "projects" && s.window == "last" && s.option_as_alt == "none"
+    assert s.problems.len() == 7
+}
+
+test "the vim and emacs keymaps are gone and fall back to standard" {
+    let vim = Settings.parse("{ \"keymap\": \"vim\" }")
+    let emacs = Settings.parse("{ \"keymap\": \"emacs\" }")
+    let odd = Settings.parse("{ \"keymap\": \"nano\" }")
+    assert vim.keymap == "standard" && emacs.keymap == "standard" && odd.keymap == "standard"
+    assert problem_mentions(vim, "vim") && problem_mentions(emacs, "emacs") && problem_mentions(odd, "keymap")
+}
+
+test "an unknown theme keeps the default" {
+    let s = Settings.parse("{ \"darkTheme\": \"Nonesuch\" }")
+    assert s.dark_theme == "Vamp Dark"
+    assert problem_mentions(s, "Nonesuch")
+}
+
+test "a theme on the wrong side keeps the default" {
+    let s = Settings.parse("{ \"darkTheme\": \"Vamp Light\", \"lightTheme\": \"Vamp Dark\" }")
+    assert s.dark_theme == "Vamp Dark" && s.light_theme == "Vamp Light"
+    assert s.problems.len() == 2
+}
+
+test "theme names match whatever their case" {
+    let s = Settings.parse("{ \"darkTheme\": \"dracula\" }")
+    assert s.problems.is_empty() && s.dark_theme == "dracula"
+}
+
+test "text that is not JSON gives the defaults and one problem" {
+    let s = Settings.parse("{ \"font\": ")
+    assert s.problems.len() == 1 && s.font_size == 14.0
+    let list = Settings.parse("[1, 2]")
+    assert list.problems.len() == 1 && list.theme_mode == "system"
+}
+
+test "a file that cannot be parsed is reported by load" {
+    provide { std.sys.MemFs } {
+        put(FILE, "{ nope")?
+        let s = load(FILE)
+        assert s.problems.len() == 1 && s.keymap == "standard"
+    }
+}
+
+test "bad entries in lists are skipped one by one" {
+    let s = Settings.parse("""
+        {
+          "hosts": [{ "from": "ssh-config" }, { "from": "carrier-pigeon" }, { "from": "command", "name": "x" }],
+          "macros": [
+            { "name": "a", "command": "echo a" },
+            { "name": "", "command": "echo b" },
+            { "name": "a", "command": "echo c" },
+            { "name": "d", "command": "echo d", "then": "shout" }
+          ],
+          "tools": [{ "name": "No command" }, { "command": "agent" }],
+          "statusParts": ["time", "weather", { "name": "No command" }, 7],
+          "startProjects": [{ "colour": 1 }, { "name": "Docs" }]
+        }
+    """)
+    assert s.host_sources == [hosts.Source.SshConfig]
+    assert s.macros == [Macro { name: "a", command: "echo a" }, Macro { name: "d", command: "echo d" }]
+    assert s.tools.len() == 1 && s.tools[0].command == "agent"
+    assert s.status_parts == [StatusPart { id: "time" }]
+    assert s.start_projects == [StartProject { name: "Docs" }]
+    assert s.problems.len() == 10
+}
+
+test "a macro without then copies" {
+    assert Settings.parse("{ \"macros\": [{ \"name\": \"a\", \"command\": \"b\" }] }").macros[0].then == "copy"
+}
+
+test "hosts written the old way are read from ansible" {
+    let s = Settings.parse("{ \"ansible\": [\"~/inventory\"] }")
+    assert s.host_sources == [hosts.Source.Ansible("~/inventory")]
+    let both = Settings.parse("{ \"ansible\": [\"~/inventory\"], \"hosts\": [] }")
+    assert both.host_sources.is_empty()
+}
+
+test "an empty statusParts list means an empty bar" {
+    assert Settings.parse("{ \"statusParts\": [] }").status_parts.is_empty()
+}
+
+test "an unreadable shortcut is reported and skipped" {
+    let s = Settings.parse("{ \"keys\": { \"terminal\": { \"Hyper+Q\": \"quit\", \"Mod+Q\": 4, \"Mod+W\": \"close\" } } }")
+    assert s.keys == [KeyOverride { spec: "Mod+W", action: .Some("close") }]
+    assert s.problems.len() == 2
+}
+
+test "overrides rebind, add and remove shortcuts" {
+    let s = Settings.parse("{ \"keys\": { \"terminal\": { \"Mod+P\": \"search\", \"Mod+T\": null } } }")
+    let k = Keymap.builtin("standard", true)
+    let t = chord_of(ui.KeyIn.Char { ch: 't' }, ui.Mods { cmd: true })
+    assert k.lookup([], t) == .Action("new-shell")
+    assert k.lookup([], mod_p()) != .Action("search")
+    s.apply_keys(mut k, true)
+    assert k.lookup([], mod_p()) == .Action("search")
+    assert k.lookup([], t) == .Nothing
+}
+
+test "a later override wins" {
+    let s = Settings.parse("{ \"keys\": { \"terminal\": { \"Mod+P\": \"search\", \"mac:Mod+P\": \"rename\" } } }")
+    let k = Keymap.builtin("standard", true)
+    s.apply_keys(mut k, true)
+    assert k.lookup([], mod_p()) == .Action("rename")
+}
+
+test "an override for the other platform does nothing" {
+    let s = Settings.parse("{ \"keys\": { \"terminal\": { \"linux:Mod+P\": \"search\" } } }")
+    let k = Keymap.builtin("standard", true)
+    s.apply_keys(mut k, true)
+    assert k.lookup([], mod_p()) != .Action("search")
+    assert s.problems.is_empty()
+}
+
+test "overrides apply on top of the tmux set" {
+    let s = Settings.parse("{ \"keymap\": \"tmux\", \"keys\": { \"terminal\": { \"Ctrl+B n\": null } } }")
+    let k = Keymap.builtin(s.keymap, false)
+    let prefix = chord_of(ui.KeyIn.Char { ch: 'b' }, ui.Mods { ctrl: true })
+    let n = chord_of(ui.KeyIn.Char { ch: 'n' }, ui.Mods {})
+    assert k.lookup([prefix], n) == .Action("next-terminal")
+    s.apply_keys(mut k, false)
+    assert k.lookup([prefix], n) == .Nothing
+}
+
+test "the path follows XDG_CONFIG_HOME, then the home folder" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home/ada")])?) } {
+        assert settings_path() == "/xdg/vamp/settings.json"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/ada")])?) } {
+        assert settings_path() == "/home/ada/.config/vamp/settings.json"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_CONFIG_HOME", ""), ("HOME", "/home/ada")])?) } {
+        assert settings_path() == "/home/ada/.config/vamp/settings.json"
+    }
+}
+
+test "load reads the file and load_default finds it" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/ada")])?) } {
+        put(FILE, "{ \"cursor\": \"outline\" }")?
+        assert load(FILE).cursor == "outline"
+        assert load_default().cursor == "outline"
+    }
+}
+
+test "writing one setting keeps the others" {
+    provide { std.sys.MemFs } {
+        put(FILE, "{ \"font\": \"Hack\", \"keys\": { \"terminal\": { \"Mod+P\": \"search\" } }, \"future\": [1, 2, { \"a\": null }], \"theme\": \"light\" }")?
+        write_setting(FILE, "theme", std.json.Value.Str { value: "dark" })?
+        let text = std.sys.Fs.read_text(FILE)?
+        let root = std.json.Value.parse(text)?
+        assert text_of(root, "theme") == "dark" && text_of(root, "font") == "Hack"
+        assert root.get_view("future") is .Some(f) && f.len() == 3u64
+        let s = load(FILE)
+        assert s.theme_mode == "dark" && s.font == "Hack"
+        assert s.keys == [KeyOverride { spec: "Mod+P", action: .Some("search") }]
+        assert text.contains("\"Mod+P\"") && text.contains("\"future\"")
+    }
+}
+
+test "writing a new key appends it and a new file is made with its folder" {
+    provide { std.sys.MemFs } {
+        write_setting(FILE, "blur", std.json.Value.Bool { value: false })?
+        assert !load(FILE).blur
+        write_setting(FILE, "keepRunning", std.json.Value.Bool { value: true })?
+        let s = load(FILE)
+        assert !s.blur && s.keep_running && s.problems.is_empty()
+        assert !std.sys.Fs.exists("$FILE.tmp")?
+    }
+}
+
+test "a file that is not valid JSON is never overwritten" {
+    provide { std.sys.MemFs } {
+        put(FILE, "{ \"font\": \"Hack\", ")?
+        assert !writes(FILE, "theme", std.json.Value.Str { value: "dark" })
+        assert std.sys.Fs.read_text(FILE)? == "{ \"font\": \"Hack\", "
+        put(FILE, "[1]")?
+        assert !writes(FILE, "theme", std.json.Value.Str { value: "dark" })
+        assert std.sys.Fs.read_text(FILE)? == "[1]"
+    }
+}
+
+test "choosing a dark theme from a light window turns the mode dark" {
+    provide { std.sys.MemFs } {
+        put(FILE, "{ \"theme\": \"light\", \"font\": \"Hack\" }")?
+        write_theme(FILE, "Dracula", false)?
+        let s = load(FILE)
+        assert s.problems.is_empty()
+        assert s.dark_theme == "Dracula" && s.theme_mode == "dark" && s.font == "Hack"
+        assert s.theme_name(false) == "Dracula"
+    }
+}
+
+test "choosing a theme on the side that is in use leaves the mode alone" {
+    provide { std.sys.MemFs } {
+        write_theme(FILE, "Atom One Light", false)?
+        let s = load(FILE)
+        assert s.light_theme == "Atom One Light" && s.theme_mode == "system" && s.dark_theme == "Vamp Dark"
+        assert s.theme_name(false) == "Atom One Light" && s.theme_name(true) == "Vamp Dark"
+    }
+}
+
+test "choosing a light theme while the system is dark turns the mode light" {
+    provide { std.sys.MemFs } {
+        write_theme(FILE, "Atom One Light", true)?
+        let s = load(FILE)
+        assert s.light_theme == "Atom One Light" && s.theme_mode == "light"
+    }
+}
+
+test "an unknown theme is refused and nothing is written" {
+    provide { std.sys.MemFs } {
+        write_theme(FILE, "Nonesuch", false) catch { UnknownTheme { .. } => {}, _ => assert false }
+        assert !std.sys.Fs.exists(FILE)?
+    }
+}
+
+test "a file written back reads the same" {
+    provide { std.sys.MemFs } {
+        put(FILE, GUIDE)?
+        let before = load(FILE)
+        write_setting(FILE, "font", std.json.Value.Str { value: "Hack Nerd Font" })?
+        let after = load(FILE)
+        assert after.problems.is_empty()
+        assert after.keys == before.keys && after.host_sources == before.host_sources
+        assert after.macros == before.macros && after.status_parts == before.status_parts
+        assert after.tools.len() == before.tools.len() && after.marked_hosts == before.marked_hosts
+        assert after.start_projects == before.start_projects
+        assert after.font_size == before.font_size && after.project_width == before.project_width
+        assert after.dark_theme == before.dark_theme && after.keymap == before.keymap
+    }
+}
+
+test "a missing file has no time and counts as changed once it appears" {
+    provide { std.sys.MemFs } {
+        assert modified(FILE) == 0i64
+        assert !changed_since(FILE, 0i64)
+        put(FILE, "{}")?
+        assert !changed_since(FILE, modified(FILE))
+    }
+}
+
+fn rewrite_is_noticed(path: str) -> bool needs { std.sys.Fs } {
+    write_setting(path, "blur", std.json.Value.Bool { value: true }) catch { _ => return false }
+    let first = modified(path)
+    if first == 0i64 || changed_since(path, first) { return false }
+    write_setting(path, "blur", std.json.Value.Bool { value: false }) catch { _ => return false }
+    changed_since(path, first) && !load(path).blur
+}
+
+test "the file counts as changed once it is written again" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("TMPDIR", "/tmp")])?), std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("vamp-settings")?
+        let noticed = rewrite_is_noticed(std.path.join(dir.path(), "vamp/settings.json"))
+        dir.close()?
+        assert noticed
+    }
+}
