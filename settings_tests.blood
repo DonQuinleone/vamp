@@ -249,13 +249,6 @@ test "a macro without then copies" {
     assert Settings.parse("{ \"macros\": [{ \"name\": \"a\", \"command\": \"b\" }] }").macros[0].then == "copy"
 }
 
-test "hosts written the old way are read from ansible" {
-    let s = Settings.parse("{ \"ansible\": [\"~/inventory\"] }")
-    assert s.host_sources == [hosts.Source.Ansible("~/inventory")]
-    let both = Settings.parse("{ \"ansible\": [\"~/inventory\"], \"hosts\": [] }")
-    assert both.host_sources.is_empty()
-}
-
 test "an empty statusParts list means an empty bar" {
     assert Settings.parse("{ \"statusParts\": [] }").status_parts.is_empty()
 }

@@ -1,6 +1,6 @@
 namespace vamp
 
-/// Hord saves 200 ms after the last change, so a burst of changes writes once.
+/// Saving waits 200 ms after the last change, so a burst of changes writes once.
 pub const SAVE_AFTER_NS: u64 = 200_000_000u64
 
 const FILE_NAME: str = "projects.json"
@@ -151,7 +151,7 @@ pub fn from_json(text: str) -> Option<Saved> {
     try { .Some(std.json.decode<Saved>(text)?) } catch { _ => .None }
 }
 
-/// `$XDG_CONFIG_HOME/vamp/projects.json`, else `~/.config/vamp/projects.json`, the name Hord uses.
+/// `$XDG_CONFIG_HOME/vamp/projects.json`, else `~/.config/vamp/projects.json`.
 pub fn config_path_in(xdg: Option<str>, home: Option<str>) -> Option<str> {
     if xdg is .Some(x) {
         if !x.is_empty() {
@@ -248,7 +248,7 @@ pub fn prune_history(dir: str, kept: Vec<u64>) needs { std.sys.Fs } {
     }
 }
 
-/// What the setting "When Hord opens" asks for.
+/// What the `opens` setting asks for.
 pub enum Opens {
     /// One project, and a terminal in it.
     Home

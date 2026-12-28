@@ -386,12 +386,6 @@ priv fn pick_host_sources(root: std.json.Value, mut p: Vec<str>) -> Vec<hosts.So
     let out: Vec<hosts.Source> = []
     let written = present(root, "hosts")
     if written.is_none() {
-        // How version 0.1 of Hord kept its inventories.
-        if present(root, "ansible") is .Some(.List { items }) {
-            for x in items.view_of() {
-                if x.as_str() is .Some(path) { out.push(hosts.Source.Ansible(path)) }
-            }
-        }
         return out
     }
     let .Some(.List { items }) = written else {
