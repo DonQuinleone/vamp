@@ -37,6 +37,8 @@ pub struct App {
     pub home: str = "/"
     pub next_id: u64 = 1u64
     pub out: Vec<Out> = []
+    /// When `on` last ran, so `shell` can schedule the terminals' timers.
+    pub now: u64 = 0u64
     pub metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
     pub font_size: f32 = FONT_DEFAULT
     pub measured: bool = false
@@ -370,10 +372,8 @@ fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     for (id, fd) in app.fds {
         sh.fd(fd, .PtyReady(id))
     }
-    if front_index(app) is .Some(i) {
-        if app.terms[i].pane.next_animation_deadline_ns() is .Some(at) {
-            sh.at("tick", at, .Tick)
-        }
+    if next_tick(app.terms.view_of(), app.now) is .Some(at) {
+        sh.at("tick", at, .Tick)
     }
     if app.status_bar && app.clock_next > 0 {
         sh.at("clock", app.clock_next, .Tick)
@@ -692,6 +692,7 @@ fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
 
 fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
+    app.now = now
     match move msg {
         .PtyReady(id) => app.out.push(.Read(id))
         .Event { id, e } => event(mut app, id, e, now, mut cmds)

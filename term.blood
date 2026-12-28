@@ -96,6 +96,20 @@ pub fn Term.tick(mut t: Term, now: u64, mut out: Vec<Out>) {
     t.apply(mut actions, now, mut out)
 }
 
+/// The earliest time any terminal has timed work to do, such as a resize waiting out its debounce.
+pub fn next_tick(terms: [Term], now: u64) -> Option<u64> {
+    let best = Option<u64>.None
+    for t in terms {
+        if t.pane.next_tick_deadline_ns(now) is .Some(at) {
+            if best is .Some(b) && b <= at {
+                continue
+            }
+            best = .Some(at)
+        }
+    }
+    best
+}
+
 /// The processes behind the terminals, kept out of `App` because they must be closed by hand.
 pub struct Sessions {
     ids: Vec<u64> = []
