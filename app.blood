@@ -1,0 +1,298 @@
+namespace vamp
+
+pub enum Msg {
+    Input { id: u64, input: ui.terminal.PaneInput }
+    PtyReady(u64)
+    Resized(ui.WindowInfo)
+    Tick
+    Close
+}
+
+pub struct App {
+    pub terms: Vec<Term> = []
+    pub focus: u64 = 0u64
+    pub next_id: u64 = 1u64
+    pub out: Vec<Out> = []
+    pub metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
+    pub font_size: f32 = 14.0
+    pub measured: bool = false
+    pub focus_pending: bool = true
+    pub fds: Vec<(u64, i32)> = []
+    pub window: ui.WindowInfo = ui.WindowInfo { w: 960.0, h: 600.0 }
+    pub headless: bool = false
+}
+
+fn term_key(id: u64) -> str { "term-${id}" }
+
+/// Command-line options. `--screenshot PATH` renders headless and saves one frame, for checks.
+pub struct Options {
+    pub screenshot: Option<str> = .None
+    pub command: Option<str> = .None
+}
+
+pub fn parse_options(args: [str]) -> Options {
+    let o = Options {}
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "--screenshot" && i + 1 < args.len() {
+            o.screenshot = .Some(args[i + 1].clone())
+            i += 1
+        } else if args[i] == "--cmd" && i + 1 < args.len() {
+            o.command = .Some(args[i + 1].clone())
+            i += 1
+        }
+        i += 1
+    }
+    o
+}
+
+const SHOT_SETTLE_NS: u64 = 1_500_000_000u64
+
+pub fn run(opts: Options) -> u8 needs {
+    ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio,
+} {
+    let r = if opts.screenshot is .Some(_) {
+        ui.app.Runner.open_headless<ui.app.Main, Msg>()
+    } else {
+        ui.app.Runner.open<ui.app.Main, Msg>()
+    }
+    defer r.close()
+    let app = App { headless: opts.screenshot is .Some(_) }
+    let sessions = Sessions {}
+    let cwd = std.sys.Env.var("HOME") ?? "/"
+    let first = true
+    let started = std.sys.Clock.now()
+    while r.next(mut app, shell, draw, on) {
+        if opts.screenshot is .Some(path) {
+            if std.sys.Clock.now() - started > SHOT_SETTLE_NS {
+                let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                    if !sh.screenshot(path) { std.sys.Stdio.eprintln("vamp: could not save ${path}") }
+                }
+                break
+            }
+            r.wake_now()
+        }
+        let changed = false
+        let _ = r.with_window(ui.app.MAIN) { mut sh => changed = window_setup(mut app, mut sh) }
+        if changed {
+            if r.window(ui.app.MAIN) is .Some(info) {
+                app.window = info
+            }
+        }
+        if first && app.measured {
+            first = false
+            if !open_term(mut app, mut sessions, cwd, opts.command) {
+                std.sys.Stdio.eprintln("vamp: could not start a shell")
+                break
+            }
+            changed = true
+        }
+        if carry_out(mut app, mut sessions) || changed || app.out.len() > 0 {
+            let _ = r.with_window(ui.app.MAIN) { mut sh => window_work(mut app, mut sessions, mut sh) }
+            r.invalidate(ui.app.MAIN)
+        }
+    }
+    Sessions.close_all(move sessions)
+    0u8
+}
+
+fn open_term(mut app: App, mut sessions: Sessions, cwd: str, command: Option<str>) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Env } {
+    let id = app.next_id
+    app.next_id += 1u64
+    let size = app.metrics.grid_for(app.window.w, app.window.h)
+    let t = Term.new(id, app.metrics, app.font_size, cwd, size)
+    if !sessions.spawn(id, cwd, size, command) {
+        return false
+    }
+    if sessions.fd(id) is .Some(fd) {
+        app.fds.push((id, fd))
+    }
+    app.terms.push(move t)
+    app.focus = app.terms.len() - 1u64
+    app.focus_pending = true
+    true
+}
+
+fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Vamp", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size { w: 960.0, h: 600.0 }, min: .Some(ui.Size { w: 320.0, h: 200.0 }) },
+    })
+    sh.on_change { info => .Resized(info) }
+    sh.on_quit(.Close)
+    if app.headless {
+        sh.frame()
+    }
+    for (id, fd) in app.fds {
+        sh.fd(fd, .PtyReady(id))
+    }
+    if app.terms.len() > 0 {
+        if app.terms[app.focus].pane.next_animation_deadline_ns() is .Some(at) {
+            sh.at("tick", at, .Tick)
+        }
+    }
+}
+
+fn draw(_id: ui.app.Main, app: App, mut v: ui.View<Msg>) {
+    if app.terms.len() == 0 {
+        v.stack("starting", ui.Box.fill().with_style(v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x101116u32, 1.0)) }))) { mut v => v.decorative() }
+        return
+    }
+    let t = app.terms[app.focus]
+    let id = t.id
+    let metrics = app.metrics
+    let size = t.pane.snap.size
+    v.stack(term_key(id), ui.Box.fill()) { mut v =>
+        ui.terminal.view_pane(t.pane, mut v)
+    }
+    v.on_input { move e =>
+        match pane_input(e, metrics, size) {
+            .Some(input) => .Send(.Input { id, input })
+            .None => .Pass
+        }
+    }
+}
+
+fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if app.focus_pending && app.terms.len() > 0 {
+        cmds.focus(ui.Id.root().child(term_key(app.terms[app.focus].id)))
+        app.focus_pending = false
+    }
+    match move msg {
+        .PtyReady(id) => app.out.push(.Read(id))
+        .Input { id, input } => {
+            if find(app, id) is .Some(i) {
+                app.terms[i].input(input, now, mut app.out)
+            }
+        }
+        .Resized(info) => {
+            app.window = info
+            resize_all(mut app, info, now)
+        }
+        .Tick => {
+            for i in 0..app.terms.len() {
+                app.terms[i].tick(now, mut app.out)
+            }
+        }
+        .Close => cmds.quit()
+    }
+}
+
+fn resize_all(mut app: App, info: ui.WindowInfo, now: u64) {
+    for i in 0..app.terms.len() {
+        app.terms[i].input(.Resize { width_pt: info.w, height_pt: info.h }, now, mut app.out)
+    }
+}
+
+fn find(app: App, id: u64) -> Option<u64> {
+    for i in 0..app.terms.len() {
+        if app.terms[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Carries out the effects that need only the processes, leaving the window's in `app.out`.
+/// Returns whether any terminal changed.
+fn carry_out(mut app: App, mut sessions: Sessions) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let changed = false
+    let rounds = 0u64
+    while has_process_work(app) && rounds < 8u64 {
+        rounds += 1u64
+        let now = std.sys.Clock.now()
+        let batch = std.mem.take(mut app.out)
+        for o in move batch {
+            match move o {
+                .Read(id) => {
+                    if find(app, id) is .Some(i) {
+                        if !sessions.read(id, mut app.terms[i], now, mut app.out) {
+                            app.terms[i].ended = true
+                            remove_fd(mut app, id)
+                        }
+                    }
+                    changed = true
+                }
+                .Send { id, bytes } => sessions.send(id, bytes.view_of())
+                .Resize { id, size, pixels } => sessions.resize(id, size, pixels)
+                other => app.out.push(move other)
+            }
+        }
+    }
+    changed || (app.terms.len() > 0 && app.terms[app.focus].pane.dirty)
+}
+
+fn has_process_work(app: App) -> bool {
+    for o in app.out {
+        match o {
+            .Read(_) | .Send { .. } | .Resize { .. } => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+fn remove_fd(mut app: App, id: u64) {
+    let kept: Vec<(u64, i32)> = []
+    for (tid, fd) in app.fds {
+        if tid != id {
+            kept.push((tid, fd))
+        }
+    }
+    app.fds = move kept
+}
+
+/// Measures the font once the window exists, so the grid fits the real cell size.
+fn window_setup(mut app: App, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if app.measured {
+        return false
+    }
+    app.metrics = measure(sh, app.font_size)
+    for i in 0..app.terms.len() {
+        app.terms[i].pane.set_metrics(app.metrics, app.font_size)
+        app.terms[i].pane.color_emoji_icons = sh.has_cap(ui.CAP_ICONS)
+    }
+    app.measured = true
+    true
+}
+
+fn window_work(mut app: App, mut sessions: Sessions, mut sh: ui.Window) needs {
+    ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Clock,
+} {
+    let batch = std.mem.take(mut app.out)
+    for o in move batch {
+        match move o {
+            .Copy(text) => { let _ = sh.clipboard_write(text) }
+            .Open(url) => ui.desktop.open_url(url) catch { _ => {} }
+            .Paste(id) => {
+                let text = sh.clipboard_read() ?? ""
+                if find(app, id) is .Some(i) {
+                    app.terms[i].input(.Paste(text), std.sys.Clock.now(), mut app.out)
+                }
+            }
+            other => app.out.push(move other)
+        }
+    }
+    for i in 0..app.terms.len() {
+        if app.terms[i].pane.has_pending_media_sync() {
+            app.terms[i].pane.sync_gpu_media(mut sh)
+        }
+    }
+    let _ = carry_out(mut app, mut sessions)
+}
+
+fn measure(sh: ui.Window, size: f32) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let base = ui.terminal.CellMetrics.default_mono()
+    let sample = sh.measure_text("MMMMMMMMMM", size, ui.FACE_MONO, "")
+    let cell_w = if std.f32.is_finite(sample) && sample >= 20.0 { sample / 10.0 } else { base.cell_w }
+    match sh.font_metrics(size, ui.FACE_MONO) {
+        .Some(fm) => {
+            if fm.valid() && fm.line_h() >= 8.0 {
+                ui.terminal.CellMetrics { cell_w, cell_h: fm.line_h() * 1.12, ascent: fm.ascent, descent: fm.descent, ..base }
+            } else {
+                ui.terminal.CellMetrics { cell_w, ..base }
+            }
+        }
+        .None => ui.terminal.CellMetrics { cell_w, ..base }
+    }
+}

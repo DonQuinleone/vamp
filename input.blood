@@ -1,0 +1,65 @@
+namespace vamp
+
+fn vt_mods(m: ui.Mods) -> vt.KeyMods {
+    vt.KeyMods { shift: m.shift, alt: m.opt, ctrl: m.ctrl, super_key: m.cmd }
+}
+
+fn vt_key(k: ui.KeyIn) -> Option<vt.Key> {
+    match k {
+        .Tab => .Some(.Tab)
+        .Enter => .Some(.Enter)
+        .Escape => .Some(.Escape)
+        .Backspace => .Some(.Backspace)
+        .Space => .Some(.Char(32u32))
+        .Insert => .Some(.Insert)
+        .Delete => .Some(.Delete)
+        .Home => .Some(.Home)
+        .End => .Some(.End)
+        .PageUp => .Some(.PageUp)
+        .PageDown => .Some(.PageDown)
+        .Left => .Some(.Left)
+        .Right => .Some(.Right)
+        .Up => .Some(.Up)
+        .Down => .Some(.Down)
+        .F { n } => .Some(.F(n))
+        .Char { ch } => .Some(.Char(ch))
+        .Hotkey { .. } => .None
+    }
+}
+
+fn vt_button(b: ui.Button) -> vt.MouseButton {
+    match b {
+        .Left => .Left
+        .Right => .Right
+        .Middle => .Middle
+    }
+}
+
+fn click_kind(clicks: u32) -> ui.terminal.ClickKind {
+    if clicks >= 3u32 { .Triple } else if clicks == 2u32 { .Double } else { .Single }
+}
+
+/// Translates a toolkit input event on a terminal into what `PaneState` takes.
+pub fn pane_input(e: ui.InputEvent, metrics: ui.terminal.CellMetrics, size: vt.GridSize) -> Option<ui.terminal.PaneInput> {
+    let mods = vt_mods(e.mods)
+    let (col, row) = metrics.hit_cell(e.x, e.y, size)
+    match e.kind {
+        .Key { key, .. } => {
+            let .Some(k) = vt_key(key) else { return .None }
+            .Some(.Key(vt.KeyEvent { key: k, mods }))
+        }
+        .Text { text } => .Some(.Commit { text: text.clone(), composed: false })
+        .Composing { text, caret } => .Some(.Preedit { text: text.clone(), cursor: caret })
+        .Down { button, clicks } => .Some(.PointerDown { button: vt_button(button), col, row, x_pt: e.x, y_pt: e.y, clicks: click_kind(clicks), mods })
+        .Up { button } => .Some(.PointerUp { button: vt_button(button), col, row, x_pt: e.x, y_pt: e.y, mods })
+        .Move => .Some(.PointerMove { col, row, x_pt: e.x, y_pt: e.y, mods })
+        .Wheel { dy, precise, .. } => {
+            let lines: f32 = if precise { dy / metrics.cell_h } else { dy }
+            let n: i64 = lines.round().to_i64()
+            if n == 0i64 { .None } else { .Some(.Scroll { delta_lines: n, mods, col, row, x_pt: e.x, y_pt: e.y }) }
+        }
+        .Focus => .Some(.Focus(true))
+        .Blur => .Some(.Focus(false))
+        _ => .None
+    }
+}

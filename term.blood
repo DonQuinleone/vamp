@@ -1,0 +1,178 @@
+namespace vamp
+
+const READ_CAP: u64 = 65_536u64
+
+/// One terminal's screen state. Its process lives in `Sessions`, under the same `id`.
+pub struct Term {
+    pub id: u64
+    pub pane: ui.terminal.PaneState
+    pub title: str = ""
+    pub cwd: str = ""
+    pub ended: bool = false
+}
+
+/// Effects that `on` asks `run` to carry out after the turn, against the processes or the window.
+pub enum Out {
+    Read(u64)
+    Send { id: u64, bytes: std.bytes.Bytes }
+    Resize { id: u64, size: vt.GridSize, pixels: Option<vt.PixelSize> }
+    Copy(str)
+    Paste(u64)
+    Open(str)
+}
+
+pub fn Term.new(id: u64, metrics: ui.terminal.CellMetrics, font_size: f32, cwd: str, size: vt.GridSize) -> Term {
+    let pane = ui.terminal.PaneState.new(size.rows, size.cols, .Dark)
+    pane.set_metrics(metrics, font_size)
+    Term { id, pane: move pane, cwd: cwd.clone() }
+}
+
+/// Turns the pane's requests into state changes and `Out` effects.
+pub fn Term.apply(mut t: Term, mut actions: Vec<ui.terminal.PaneAction>, mut out: Vec<Out>) {
+    let pending = std.mem.take(mut actions)
+    for a in move pending {
+        match move a {
+            .SendBytes(bytes) => out.push(.Send { id: t.id, bytes: move bytes })
+            .ResizePty { size, pixels } => out.push(.Resize { id: t.id, size, pixels })
+            .CopyText(text) => out.push(.Copy(move text))
+            .OpenLink(target) => {
+                if target is .Url(url) {
+                    out.push(.Open(url.clone()))
+                }
+            }
+            .RequestPaste => out.push(.Paste(t.id))
+            .TitleChanged(title) => t.title = move title
+            .CwdChanged(cwd) => t.cwd = move cwd
+            _ => {}
+        }
+    }
+}
+
+pub fn Term.input(mut t: Term, input: ui.terminal.PaneInput, now: u64, mut out: Vec<Out>) {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    t.pane.handle_input(input, now, mut actions)
+    t.apply(mut actions, mut out)
+}
+
+pub fn Term.feed(mut t: Term, bytes: [u8], now: u64, mut out: Vec<Out>) {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    t.pane.feed(bytes, now, mut actions)
+    t.apply(mut actions, mut out)
+}
+
+pub fn Term.tick(mut t: Term, now: u64, mut out: Vec<Out>) {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    t.pane.tick(now, mut actions)
+    t.apply(mut actions, mut out)
+}
+
+/// The processes behind the terminals, kept out of `App` because they must be closed by hand.
+pub struct Sessions {
+    ids: Vec<u64> = []
+    live: Vec<Option<ui.terminal.LocalSession>> = []
+    rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_CAP)
+}
+
+pub fn Sessions.spawn(mut s: Sessions, id: u64, cwd: str, size: vt.GridSize, command: Option<str>) -> bool needs {
+    pty.PtySys, std.os.Libc, std.sys.Env,
+} {
+    let program = std.sys.Env.var("SHELL") ?? "/bin/sh"
+    let res: Result<ui.terminal.LocalSession, std.sys.IoError> = try {
+        let args: Vec<str> = match command {
+            .Some(c) => ["-lc", c.clone()]
+            .None => ["-l"]
+        }
+        Result.Ok(ui.terminal.LocalSession.spawn(program, args.view_of(), cwd, size)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match move res {
+        .Ok(session) => {
+            s.ids.push(id)
+            s.live.push(.Some(move session))
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+fn Sessions.index(s: Sessions, id: u64) -> Option<u64> {
+    for i in 0..s.ids.len() {
+        if s.ids[i] == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Sessions.fd(s: Sessions, id: u64) -> Option<i32> {
+    if s.index(id) is .Some(i) {
+        if s.live[i] is .Some(session) {
+            return session.wait_handle().as_raw_fd()
+        }
+    }
+    .None
+}
+
+/// Reads what the process has written. Returns `false` once it has gone.
+pub fn Sessions.read(mut s: Sessions, id: u64, mut t: Term, now: u64, mut out: Vec<Out>) -> bool needs {
+    pty.PtySys, std.os.Libc,
+} {
+    let .Some(i) = s.index(id) else { return false }
+    let alive = true
+    let slot = std.mem.take(mut s.live[i])
+    if move slot is .Some(session) {
+        loop {
+            s.rx.clear()
+            let got = session.poll_read(mut s.rx) catch { _ => ui.terminal.PollRead.Eof }
+            match got {
+                .Ready(_) => t.feed(s.rx.view_of(), now, mut out)
+                .Pending => break
+                .Eof => {
+                    alive = false
+                    break
+                }
+            }
+        }
+        if alive {
+            s.put(i, move session)
+        } else {
+            let _ = session.close()
+        }
+    } else {
+        alive = false
+    }
+    alive
+}
+
+pub fn Sessions.send(mut s: Sessions, id: u64, bytes: [u8]) needs { pty.PtySys, std.os.Libc } {
+    let .Some(i) = s.index(id) else { return }
+    let slot = std.mem.take(mut s.live[i])
+    if move slot is .Some(session) {
+        let _ = session.send(bytes) catch { _ => 0u64 }
+        s.put(i, move session)
+    }
+}
+
+fn Sessions.put(mut s: Sessions, i: u64, move session: ui.terminal.LocalSession) needs { pty.PtySys, std.os.Libc } {
+    let old = std.mem.replace(mut s.live[i], .Some(move session))
+    if move old is .Some(stale) {
+        let _ = stale.kill_and_close()
+    }
+}
+
+pub fn Sessions.resize(s: Sessions, id: u64, size: vt.GridSize, pixels: Option<vt.PixelSize>) needs { pty.PtySys } {
+    let .Some(i) = s.index(id) else { return }
+    if s.live[i] is .Some(session) {
+        session.resize(size, pixels) catch { _ => {} }
+    }
+}
+
+pub fn Sessions.close_all(move s: Sessions) needs { pty.PtySys, std.os.Libc } {
+    let Sessions { live, .. } = move s
+    for slot in move live {
+        if move slot is .Some(session) {
+            let _ = session.kill_and_close()
+        }
+    }
+}
