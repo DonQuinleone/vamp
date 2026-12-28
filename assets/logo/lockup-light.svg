@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-40 -152 1461 476" role="img" aria-label="Vamp">
+  <title>Vamp</title>
+  <g transform="translate(-35.3 -150.4) scale(.767)">
+  <g fill="#140A0E">
+    <path d="M46 50H196C194 192 212 342 254 462C166 364 82 218 46 50Z"/>
+    <path d="M462 50C434 230 346 380 254 462C322 356 380 216 406 50Z"/>
+  </g>
+  <g fill="#D90F2B">
+    <circle cx="430" cy="322" r="35"/>
+    <circle cx="430" cy="424" r="35"/>
+  </g>
+  </g>
+  <g transform="translate(405 0)">
+  <g fill="#140A0E">
+    <path d="M0 0H44L95 109.5L146 0H190L95 204Z"/>
+    <path fill-rule="evenodd" d="M176 100a100 100 0 1 0 200 0a100 100 0 1 0-200 0ZM220 100a56 56 0 1 0 112 0a56 56 0 1 0-112 0Z"/>
+    <rect x="332" width="44" height="200"/>
+    <rect x="426" width="44" height="200"/>
+    <path d="M426 86A86 86 0 0 1 598 86V200H554V86A42 42 0 0 0 470 86Z"/>
+    <path d="M554 86A86 86 0 0 1 726 86V200H682V86A42 42 0 0 0 598 86Z"/>
+    <path d="M776 0H820V246L776 284Z"/>
+    <path fill-rule="evenodd" d="M776 100a100 100 0 1 0 200 0a100 100 0 1 0-200 0ZM820 100a56 56 0 1 0 112 0a56 56 0 1 0-112 0Z"/>
+  </g>
+  </g>
+</svg>
