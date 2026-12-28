@@ -1,0 +1,431 @@
+namespace vamp
+
+/// Hord saves 200 ms after the last change, so a burst of changes writes once.
+pub const SAVE_AFTER_NS: u64 = 200_000_000u64
+
+const FILE_NAME: str = "projects.json"
+/// A layout nested deeper than this is a broken file, not a window.
+const DEPTH_MAX: u64 = 64u64
+
+@derive(std.Json)
+pub struct SavedTerm {
+    /// The id the app used when it saved; layouts refer to it. `restore` hands out fresh ones.
+    pub id: u64 = 0u64
+    pub name: str = ""
+    pub cwd: str = ""
+    pub command: Option<str> = .None
+    /// `shell` or `tool`.
+    pub kind: str = "shell"
+}
+
+@derive(std.Json)
+pub struct SavedProject {
+    pub name: str = ""
+    pub colour: u64 = 0u64
+    pub folder: str = ""
+    pub collapsed: bool = false
+    /// Index into `terms` of the one that was open here.
+    pub open: u64 = 0u64
+    pub terms: Vec<SavedTerm> = []
+}
+
+/// One node of a layout: a leaf is `split == false` and names a terminal in `id`.
+@derive(std.Json)
+pub struct SavedNode {
+    pub split: bool = false
+    pub id: u64 = 0u64
+    pub below: bool = false
+    pub share: f32 = 0.5
+    pub a: u64 = 0u64
+    pub b: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct SavedLayout {
+    pub root: u64 = 0u64
+    pub nodes: Vec<SavedNode> = []
+}
+
+@derive(std.Json)
+pub struct SavedSidebar {
+    pub shown: bool = true
+    pub compact: bool = false
+    pub width: Option<f32> = .None
+}
+
+@derive(std.Json)
+pub struct SavedWindow {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub maximised: bool = false
+    pub full_screen: bool = false
+}
+
+/// Everything the next start needs to bring back what is open.
+@derive(std.Json)
+pub struct Saved {
+    pub projects: Vec<SavedProject> = []
+    /// Index of the project in front.
+    pub current: u64 = 0u64
+    pub layouts: Vec<SavedLayout> = []
+    pub sidebar: SavedSidebar = SavedSidebar {}
+    pub window: Option<SavedWindow> = .None
+}
+
+fn kind_name(k: Kind) -> str {
+    match k {
+        .Shell => "shell"
+        .Tool => "tool"
+    }
+}
+
+fn kind_of(name: str) -> Kind {
+    if name == "tool" { .Tool } else { .Shell }
+}
+
+pub fn SavedTerm.of(t: Term) -> SavedTerm {
+    SavedTerm { id: t.id, name: t.name.clone(), cwd: t.cwd.clone(), command: t.command.clone(), kind: kind_name(t.watch.kind) }
+}
+
+/// Packs the nodes a layout still uses, root first, so unused arena slots are not saved.
+pub fn SavedLayout.of(l: Layout) -> SavedLayout {
+    let out = SavedLayout {}
+    let _ = pack(l, l.root, 0u64, mut out)
+    out
+}
+
+fn pack(l: Layout, n: u64, depth: u64, mut out: SavedLayout) -> u64 {
+    let at = out.nodes.len()
+    out.nodes.push(SavedNode {})
+    if n >= l.nodes.len() || depth > DEPTH_MAX {
+        return at
+    }
+    match l.nodes[n] {
+        .Leaf(id) => out.nodes[at] = SavedNode { id }
+        .Split { below, share, a, b } => {
+            let na = pack(l, a, depth + 1u64, mut out)
+            let nb = pack(l, b, depth + 1u64, mut out)
+            out.nodes[at] = SavedNode { split: true, below, share, a: na, b: nb }
+        }
+    }
+    at
+}
+
+/// Builds what is saved from the app's state. Terminals the workspace lists but `terms` lacks are left out.
+pub fn snapshot(ws: Workspace, terms: Vec<Term>, layouts: Vec<Layout>, sidebar: SavedSidebar, window: Option<SavedWindow>) -> Saved {
+    let s = Saved { current: ws.current, sidebar: sidebar.clone(), window: window.clone() }
+    for p in ws.projects {
+        let sp = SavedProject { name: p.name.clone(), colour: p.colour, folder: p.folder.clone(), collapsed: p.collapsed }
+        let open = 0u64
+        for i in 0..p.terms.len() {
+            for t in terms {
+                if t.id == p.terms[i] {
+                    if i == p.open {
+                        open = sp.terms.len()
+                    }
+                    sp.terms.push(SavedTerm.of(t))
+                    break
+                }
+            }
+        }
+        sp.open = open
+        s.projects.push(sp)
+    }
+    for l in layouts {
+        if l.ids().len() > 1 {
+            s.layouts.push(SavedLayout.of(l))
+        }
+    }
+    s
+}
+
+pub fn to_json(s: Saved) -> str {
+    let text = std.json.encode(s)
+    std.json.format_pretty(text) catch { _ => text }
+}
+
+/// None when the text is not a saved session at all.
+pub fn from_json(text: str) -> Option<Saved> {
+    try { .Some(std.json.decode<Saved>(text)?) } catch { _ => .None }
+}
+
+/// `$XDG_CONFIG_HOME/vamp/projects.json`, else `~/.config/vamp/projects.json`, the name Hord uses.
+pub fn config_path_in(xdg: Option<str>, home: Option<str>) -> Option<str> {
+    if xdg is .Some(x) {
+        if !x.is_empty() {
+            return .Some("${x}/vamp/${FILE_NAME}")
+        }
+    }
+    if home is .Some(h) {
+        if !h.is_empty() {
+            return .Some("${h}/.config/vamp/${FILE_NAME}")
+        }
+    }
+    .None
+}
+
+pub fn config_path() -> Option<str> needs { std.sys.Env } {
+    config_path_in(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
+}
+
+/// Where each terminal's scrollback is kept: `$XDG_DATA_HOME/vamp/history`, else `~/.local/share/vamp/history`.
+pub fn history_dir_in(xdg: Option<str>, home: Option<str>) -> Option<str> {
+    if xdg is .Some(x) {
+        if !x.is_empty() {
+            return .Some("${x}/vamp/history")
+        }
+    }
+    if home is .Some(h) {
+        if !h.is_empty() {
+            return .Some("${h}/.local/share/vamp/history")
+        }
+    }
+    .None
+}
+
+pub fn history_dir() -> Option<str> needs { std.sys.Env } {
+    history_dir_in(std.sys.Env.var("XDG_DATA_HOME"), std.sys.Env.var("HOME"))
+}
+
+/// Whether a change at `changed` is old enough to write. `now` and `changed` are nanoseconds from one clock.
+pub fn save_due(now: u64, changed: Option<u64>) -> bool {
+    if changed is .Some(c) {
+        now >= c && now - c >= SAVE_AFTER_NS
+    } else {
+        false
+    }
+}
+
+/// Writes through a temporary file and a rename, so a crash leaves the old file or the new one.
+pub fn save(path: str, s: Saved) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(to_json(s)))?
+}
+
+pub struct Loaded {
+    pub saved: Saved = Saved {}
+    /// False when a file is there that is not a saved session. Do not write over it: a newer
+    /// version may have made it.
+    pub readable: bool = true
+}
+
+/// A missing or broken file gives an empty `Saved`.
+pub fn load(path: str) -> Loaded needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return Loaded {} }
+    if from_json(text) is .Some(s) {
+        Loaded { saved: s }
+    } else {
+        Loaded { readable: false }
+    }
+}
+
+fn history_file(dir: str, id: u64) -> str {
+    "${dir}/${id}"
+}
+
+pub fn save_history(dir: str, id: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(history_file(dir, id), bytes)?
+}
+
+/// Empty when the terminal has none.
+pub fn load_history(dir: str, id: u64) -> Vec<u8> needs { std.sys.Fs } {
+    try { std.sys.Fs.read(history_file(dir, id))? } catch { _ => [] }
+}
+
+/// Saved output lasts only as long as the terminals it belongs to: removes every file not in `kept`.
+pub fn prune_history(dir: str, kept: Vec<u64>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for e in entries {
+        if e.kind is .File && !kept.contains(std.num.parse_u64(e.name) ?? std.u64.MAX) {
+            let _ = try { std.sys.Fs.remove("${dir}/${e.name}")? } catch { _ => {} }
+        }
+    }
+}
+
+/// What the setting "When Hord opens" asks for.
+pub enum Opens {
+    /// One project, and a terminal in it.
+    Home
+    /// The projects, with no terminals open in them.
+    Projects
+    /// The projects, with their terminals and layouts.
+    Terminals
+    /// A list the user wrote: no terminals.
+    Chosen(Vec<StartProject>)
+}
+
+pub struct StartProject {
+    pub name: str
+    pub colour: u64 = 0u64
+    pub folder: str = ""
+}
+
+/// The projects as "Projects I choose" is filled from.
+pub fn start_projects(ws: Workspace) -> Vec<StartProject> {
+    let out: Vec<StartProject> = []
+    for p in ws.projects {
+        out.push(StartProject { name: p.name.clone(), colour: p.colour, folder: p.folder.clone() })
+    }
+    out
+}
+
+/// A terminal to start, under the fresh id the app was handed.
+pub struct Spawn {
+    pub id: u64
+    /// Where it was in the file, for `Restored.read_history`.
+    pub was: u64
+    pub project: u64
+    pub name: str
+    pub cwd: str
+    pub command: Option<str>
+    pub kind: Kind
+    /// What it showed when the app closed; empty until `read_history`.
+    pub history: Vec<u8> = []
+}
+
+pub struct Restored {
+    pub workspace: Workspace
+    pub layouts: Vec<Layout> = []
+    pub spawns: Vec<Spawn> = []
+    /// The next free id: the app carries on from here.
+    pub next_id: u64
+    pub sidebar: SavedSidebar = SavedSidebar {}
+    pub window: Option<SavedWindow> = .None
+    /// Nothing came back, so the app opens a shell in the front project.
+    pub fresh: bool = false
+    /// See `Loaded.readable`.
+    pub readable: bool = true
+}
+
+/// Reads each terminal's saved scrollback into its `Spawn`.
+pub fn Restored.read_history(mut r: Restored, dir: str) needs { std.sys.Fs } {
+    for i in 0..r.spawns.len() {
+        r.spawns[i].history = load_history(dir, r.spawns[i].was)
+    }
+}
+
+/// Turns what was saved into a workspace and layouts under fresh ids from `first_id`, and the terminals to start.
+pub fn restore(s: Saved, opens: Opens, first_id: u64, home: str) -> Restored {
+    let w = Workspace {}
+    let r = Restored { workspace: Workspace {}, next_id: first_id, sidebar: s.sidebar.clone(), window: s.window.clone() }
+    match opens {
+        .Home => {}
+        .Chosen(list) => {
+            for p in list {
+                w.new_project(p.name, p.folder)
+                let at = w.projects.len() - 1u64
+                w.projects[at].colour = p.colour % COLOUR_COUNT
+            }
+        }
+        _ => {
+            for p in s.projects {
+                w.new_project(p.name, p.folder)
+                let at = w.projects.len() - 1u64
+                w.projects[at].colour = p.colour % COLOUR_COUNT
+                w.projects[at].collapsed = p.collapsed
+            }
+            if w.projects.len() > 0 {
+                w.current = std.num.min(s.current, w.projects.len() - 1u64)
+            }
+        }
+    }
+    let ids: Map<u64, (u64, u64)> = Map.new()
+    if opens is .Terminals {
+        for pi in 0..s.projects.len() {
+            let sp = s.projects[pi]
+            for t in sp.terms {
+                let id = r.next_id
+                r.next_id += 1u64
+                let cwd = if t.cwd.is_empty() { sp.folder.clone() } else { t.cwd.clone() }
+                r.spawns.push(Spawn { id, was: t.id, project: pi, name: t.name.clone(), cwd, command: t.command.clone(), kind: kind_of(t.kind) })
+                w.projects[pi].terms.push(id)
+                if !ids.contains(t.id) {
+                    ids.insert(t.id, (id, pi))
+                }
+            }
+            if sp.terms.len() > 0 {
+                w.projects[pi].open = std.num.min(sp.open, sp.terms.len() - 1u64)
+            }
+        }
+        let used: Set<u64> = Set.new()
+        for l in s.layouts {
+            let built = rebuild(l, ids, mut used)
+            if built is .Some(b) {
+                r.layouts.push(b)
+            }
+        }
+    }
+    if w.projects.is_empty() {
+        r.fresh = true
+        r.workspace = Workspace.with_home(home)
+    } else {
+        r.fresh = r.spawns.is_empty()
+        r.workspace = w
+    }
+    r
+}
+
+/// Remaps a saved layout onto the fresh ids. A layout that is not a tree of known terminals from
+/// one project, or that holds fewer than two, is dropped.
+fn rebuild(l: SavedLayout, ids: Map<u64, (u64, u64)>, mut used: Set<u64>) -> Option<Layout> {
+    let out = Layout {}
+    let seen: Set<u64> = Set.new()
+    let leaves: Vec<u64> = []
+    let project: Option<u64> = .None
+    let ok = graft(l, l.root, 0u64, ids, mut seen, mut leaves, mut project, mut out)
+    if ok is .None || leaves.len() < 2 {
+        return .None
+    }
+    for id in leaves {
+        if used.contains(id) {
+            return .None
+        }
+    }
+    for id in leaves {
+        let _ = used.insert(id)
+    }
+    out.root = ok ?? 0u64
+    .Some(out)
+}
+
+fn graft(l: SavedLayout, n: u64, depth: u64, ids: Map<u64, (u64, u64)>, mut seen: Set<u64>, mut leaves: Vec<u64>, mut project: Option<u64>, mut out: Layout) -> Option<u64> {
+    if n >= l.nodes.len() || depth > DEPTH_MAX || !seen.insert(n) {
+        return .None
+    }
+    let node = l.nodes[n]
+    if !node.split {
+        let .Some(found) = ids.lookup(node.id) else { return .None }
+        let (id, pi) = found
+        if project is .Some(p) {
+            if p != pi {
+                return .None
+            }
+        }
+        project = .Some(pi)
+        out.nodes.push(.Leaf(id))
+        leaves.push(id)
+        return .Some(out.nodes.len() - 1u64)
+    }
+    let at = out.nodes.len()
+    out.nodes.push(.Leaf(0u64))
+    let .Some(a) = graft(l, node.a, depth + 1u64, ids, mut seen, mut leaves, mut project, mut out) else { return .None }
+    let .Some(b) = graft(l, node.b, depth + 1u64, ids, mut seen, mut leaves, mut project, mut out) else { return .None }
+    let share = std.f32.clamp(node.share, SHARE_MIN, SHARE_MAX)
+    out.nodes[at] = .Split { below: node.below, share, a, b }
+    .Some(at)
+}
+
+/// Reads the file and the scrollback and restores them, in one go.
+pub fn open(path: str, history: str, opens: Opens, first_id: u64, home: str) -> Restored needs { std.sys.Fs } {
+    let loaded = load(path)
+    let r = restore(loaded.saved, opens, first_id, home)
+    r.readable = loaded.readable
+    r.read_history(history)
+    r
+}
