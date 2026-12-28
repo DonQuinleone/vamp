@@ -40,7 +40,21 @@ cd vamp
 blood build --release -o build/vamp
 ```
 
-On macOS, `tools/bundle-macos.sh` wraps the build in `build/Vamp.app`, which you can drag to Applications. On Linux, `tools/install-linux.sh` installs the binary, the desktop entry and the icons under `~/.local`, or under `PREFIX` if you set it.
+On macOS, `tools/bundle-macos.sh` wraps the build in `build/Vamp.app`, which you can drag to Applications.
+
+On Linux, Vamp needs Clang 19 or newer, a Vulkan driver, the Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig development packages, and [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) v29. On Debian 13 or Ubuntu 25.04:
+
+```sh
+sudo apt install clang lld libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libfreetype-dev libharfbuzz-dev libfontconfig-dev mesa-vulkan-drivers
+curl -fLO https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-$(uname -m)-release.zip
+unzip wgpu-linux-$(uname -m)-release.zip -d wgpu
+sudo cp -r wgpu/include/webgpu /usr/local/include/
+sudo cp wgpu/lib/libwgpu_native.so /usr/local/lib/
+sudo ldconfig
+```
+
+Blood finds wgpu-native in the system paths on its own. Then build as above, and run `tools/install-linux.sh` to install the binary, the desktop entry and the icons under `~/.local`, or under `PREFIX` if you set it.
 
 ## Shortcuts
 
