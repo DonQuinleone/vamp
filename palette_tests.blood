@@ -42,3 +42,16 @@ test "backspace removes a whole character" {
     assert p.query == "caf"
     assert p.shown().is_empty()
 }
+
+test "new items keep the selected item selected" {
+    let p = sample()
+    p.move_by(1i64)
+    p.replace_items([
+        Item { label: "db1.example.com", value: "4" },
+        Item { label: "build", detail: "Home", value: "1" },
+        Item { label: "web1.example.com", detail: "Servers", value: "2" },
+    ])
+    assert p.current() is .Some(it) && it.value == "2"
+    p.replace_items([Item { label: "build", value: "1" }])
+    assert p.selected == 0u64
+}

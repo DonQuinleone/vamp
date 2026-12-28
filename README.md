@@ -18,7 +18,7 @@ Vamp keeps your shells in projects, remembers every command you ran, and puts yo
 - **Splits.** Split a terminal side by side or one above the other, move between splits with the arrow keys, resize them and zoom one to fill the window. The split you're typing in is framed in its project's colour.
 - **Command tracking.** Jump back through the commands you ran, highlight one or several, and copy their output with or without the command line. It reads the marks modern shells send and falls back to watching what you type, so it works over SSH and in shells that send nothing.
 - **Find anything.** Cmd+K finds terminals, hosts, AI tools, macros and every action. Cmd+J lists the commands in a terminal and Cmd+L the links in it.
-- **Hosts.** Connect to servers from your SSH config, known hosts, Ansible inventories, Terraform state, Tailscale, NetBird, Coder or a command of your own.
+- **Hosts.** Connect to servers from your SSH config, known hosts, Ansible inventories, Terraform state, Tailscale, NetBird, Coder or a command of your own. The list opens at once with your SSH files and what was found last time, and hosts from programs join it as each one answers.
 - **AI tools.** Start Claude Code, Codex, OpenCode, Gemini CLI, Aider and 18 more from the ones installed on your PATH. The sidebar shows whether each one is working, done or waiting for you.
 - **Macros.** Run a command and copy, type or run its output. Passwords can be copied as a secret, which is cleared from the clipboard after 45 seconds.
 - **Themes.** Vamp Dark, Vamp Light and 1,331 others, previewed as you move through the list.

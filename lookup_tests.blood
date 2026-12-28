@@ -1,0 +1,75 @@
+namespace vamp
+
+priv fn found(label: str, names: [str]) -> hosts.Report {
+    let r = hosts.Report { label: label.clone() }
+    for n in names { r.hosts.push(hosts.Host { name: n.clone(), target: n.clone(), source: label.clone() }) }
+    r
+}
+
+priv fn names(hs: [hosts.Host]) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in hs { out.push(h.name.clone()) }
+    out
+}
+
+test "a newer report of a source takes the place of the last one" {
+    let cache: Vec<hosts.Report> = []
+    assert keep_report(mut cache, found("Tailscale", ["web1"])) is .None
+    assert keep_report(mut cache, found("Tailscale", ["web1", "web2"])) is .None
+    assert cache.len() == 1
+    assert cache[0].hosts.len() == 2
+}
+
+test "an error is told once until the source says something else" {
+    let cache: Vec<hosts.Report> = []
+    let down = hosts.Report { label: "NetBird", error: .Some("Not connected") }
+    assert keep_report(mut cache, down.clone()) == .Some("NetBird: Not connected")
+    assert keep_report(mut cache, down.clone()) is .None
+    assert keep_report(mut cache, found("NetBird", ["db1"])) is .None
+    assert keep_report(mut cache, down.clone()) == .Some("NetBird: Not connected")
+}
+
+test "hosts are listed in the order of the sources, whichever finished first" {
+    let cache: Vec<hosts.Report> = []
+    let _ = keep_report(mut cache, found("Coder", ["dev"]))
+    let _ = keep_report(mut cache, found("SSH config", ["web1"]))
+    let sources: Vec<hosts.Source> = [.SshConfig, .Tailscale, .Coder]
+    assert names(gathered(sources.view_of(), cache.view_of()).view_of()) == ["web1", "dev"]
+    let _ = keep_report(mut cache, found("Tailscale", ["box", "web1"]))
+    assert names(gathered(sources.view_of(), cache.view_of()).view_of()) == ["web1", "box", "dev"]
+}
+
+test "sources no longer in the settings are left out" {
+    let cache: Vec<hosts.Report> = []
+    let _ = keep_report(mut cache, found("Coder", ["dev"]))
+    let sources: Vec<hosts.Source> = [.SshConfig]
+    assert gathered(sources.view_of(), cache.view_of()).is_empty()
+}
+
+test "a child's report is read back under the label it was asked for" {
+    let sent: Vec<hosts.Report> = [found("Ansible ~/infra", ["web1.example.com"])]
+    let text = std.json.encode(sent).replace("\n", "\r\n")
+    let r = lookup_reports("Ansible ~/infra", text)
+    assert r.error is .None
+    assert r.hosts == sent[0].hosts
+    assert lookup_reports("Coder", "Killed") == hosts.Report { label: "Coder", error: .Some("Cannot be read") }
+    assert lookup_reports("Coder", "[]") == hosts.Report { label: "Coder", error: .Some("Cannot be read") }
+}
+
+test "a source survives the trip to the child" {
+    let sources: Vec<hosts.Source> = [
+        .SshConfig, .KnownHosts, .Ansible("~/infra"), .Ansible(""), .Terraform("~/tf"), .Tailscale, .NetBird, .Coder,
+        .Command { name: "Lab", command: "lab-hosts --json \"a b\"" },
+    ]
+    for s in sources {
+        let back: Option<hosts.Source> = try { hosts.Source.from_json(std.json.Value.parse(s.to_json().encode())?) } catch { _ => .None }
+        assert back == .Some(s.clone())
+    }
+}
+
+test "only files are read at once" {
+    assert reads_at_once(.SshConfig)
+    assert reads_at_once(.KnownHosts)
+    assert !reads_at_once(.Terraform("~/state.tfstate"))
+    assert !reads_at_once(.Tailscale)
+}
