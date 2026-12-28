@@ -1,0 +1,1864 @@
+namespace vamp
+
+pub enum Msg {
+    Event { id: u64, e: ui.InputEvent }
+    PaletteKey(ui.InputEvent)
+    PaletteChoose(u64)
+    PaletteClose
+    Pick(Row)
+    PtyReady(u64)
+    Resized(ui.WindowInfo)
+    Tick
+    Close
+}
+
+const SIDE_W: f32 = 220.0
+const SIDE_MIN: f32 = 140.0
+const SIDE_MAX: f32 = 480.0
+const SIDE_COMPACT: f32 = 52.0
+const STATUS_H: f32 = 26.0
+const CLOCK_EVERY_NS: u64 = 15_000_000_000u64
+const MESSAGE_NS: u64 = 3_000_000_000u64
+const SETTINGS_EVERY_NS: u64 = 1_000_000_000u64
+const SAVE_EVERY_NS: u64 = 1_000_000_000u64
+const SECRET_NS: u64 = 45_000_000_000u64
+const MACRO_TIMEOUT_NS: u64 = 120_000_000_000u64
+// Line editors such as ble.sh turn a Return that arrives with other input into a new line.
+const ENTER_AFTER_NS: u64 = 100_000_000u64
+const HOLD_NS: u64 = 1_000_000_000u64
+const FONT_DEFAULT: f32 = 14.0
+
+pub struct App {
+    pub terms: Vec<Term> = []
+    pub ws: Workspace = Workspace {}
+    pub keymap: Keymap = Keymap {}
+    pub pending: Vec<Chord> = []
+    pub mac: bool = true
+    pub home: str = "/"
+    pub next_id: u64 = 1u64
+    pub out: Vec<Out> = []
+    pub metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
+    pub font_size: f32 = FONT_DEFAULT
+    pub measured: bool = false
+    pub remeasure: bool = false
+    pub focus_pending: bool = true
+    pub fds: Vec<(u64, i32)> = []
+    pub window: ui.WindowInfo = ui.WindowInfo { w: 960.0, h: 600.0 }
+    pub headless: bool = false
+    pub sidebar: bool = true
+    pub compact: bool = false
+    pub side_w: f32 = SIDE_W
+    pub look: Look = Look {}
+    pub theme: ui.terminal.Theme = ui.terminal.Theme.dark()
+    pub theme_name: str = ""
+    /// Actions only `ui.Cmds` can carry out, such as quitting.
+    pub later: Vec<str> = []
+    pub layouts: Vec<Layout> = []
+    /// Shows only the terminal in front, whatever it was split with.
+    pub zoomed: bool = false
+    pub palette: Option<Palette> = .None
+    /// A palette waiting for `run` to fill it from the file system or other programs.
+    pub fill: Option<PaletteKind> = .None
+    pub hosts: Vec<hosts.Host> = []
+    pub tools: Vec<Tool> = []
+    pub status_bar: bool = true
+    pub branch: str = ""
+    pub branch_dir: str = ""
+    pub clock: str = ""
+    pub clock_next: u64 = 0u64
+    /// A short note such as "3 lines copied", shown in the status bar until `message_until`.
+    pub message: str = ""
+    pub message_until: u64 = 0u64
+    pub settings: Settings = Settings {}
+    pub settings_file: str = ""
+    pub settings_stamp: i64 = 0i64
+    pub settings_checked: u64 = 0u64
+    /// The theme picked in the theme menu, for `run` to write to the settings file.
+    pub chosen_theme: str = ""
+    pub saved_json: str = ""
+    pub saved_checked: u64 = 0u64
+    pub restore_file: str = ""
+    pub restore_readable: bool = true
+    /// The secret a macro last copied, so it can be cleared from the clipboard.
+    pub secret: str = ""
+    pub secret_until: u64 = 0u64
+    /// Returns to press once the line a macro typed has been read: (terminal, when).
+    pub enters: Vec<(u64, u64)> = []
+    /// Text waiting on the user's yes before it is pasted: (terminal, text).
+    pub held_paste: Option<(u64, str)> = .None
+    /// An action that runs once its keys have been held for a second, and when.
+    pub hold: str = ""
+    pub hold_at: u64 = 0u64
+    /// The window's size when it opens, from the last session.
+    pub open_w: f32 = 960.0
+    pub open_h: f32 = 600.0
+    pub glass_on: bool = false
+    pub open_settings: bool = false
+}
+
+fn term_key(id: u64) -> str { "term-${id}" }
+
+/// Command-line options. `--screenshot PATH` renders headless and saves one frame, for checks.
+pub struct Options {
+    pub screenshot: Option<str> = .None
+    pub command: Option<str> = .None
+    /// Keys to press once the window is up, for checks: `Mod+T`, `Mod+N` and so on, separated by `,`.
+    pub keys: Option<str> = .None
+}
+
+pub fn parse_options(args: [str]) -> Options {
+    let o = Options {}
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "--screenshot" && i + 1 < args.len() {
+            o.screenshot = .Some(args[i + 1].clone())
+            i += 1
+        } else if args[i] == "--cmd" && i + 1 < args.len() {
+            o.command = .Some(args[i + 1].clone())
+            i += 1
+        } else if args[i] == "--keys" && i + 1 < args.len() {
+            o.keys = .Some(args[i + 1].clone())
+            i += 1
+        }
+        i += 1
+    }
+    o
+}
+
+const SHOT_SETTLE_NS: u64 = 1_500_000_000u64
+const KEYS_AFTER_NS: u64 = 2_000_000_000u64
+
+pub fn run(opts: Options) -> u8 needs {
+    ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio,
+    std.sys.Fs, std.sys.Process,
+} {
+    let r = if opts.screenshot is .Some(_) {
+        ui.app.Runner.open_headless<ui.app.Main, Msg>()
+    } else {
+        ui.app.Runner.open<ui.app.Main, Msg>()
+    }
+    defer r.close()
+    let mac = ui.terminal.HostPlatform.current() == .MacOs
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let app = App {
+        headless: opts.screenshot is .Some(_),
+        mac,
+        home: home.clone(),
+        keymap: Keymap.builtin("standard", mac),
+        ws: Workspace.with_home(home),
+    }
+    if theme_named("Vamp Dark") is .Some(t) {
+        app.theme = t.clone()
+        app.theme_name = "Vamp Dark"
+    }
+    app.settings_file = settings_path()
+    app.settings_stamp = modified(app.settings_file)
+    apply_settings(mut app, load_settings(app.settings_file), std.sys.Clock.now())
+    app.look = see_through(Look.from_theme(app.theme), app.settings)
+    let sessions = Sessions {}
+    let first = true
+    let keys_pressed = false
+    let started = std.sys.Clock.now()
+    while r.next(mut app, shell, draw, on) {
+        if opts.screenshot is .Some(path) {
+            let settle = if opts.keys is .None { SHOT_SETTLE_NS } else { KEYS_AFTER_NS + SHOT_SETTLE_NS }
+            if std.sys.Clock.now() - started > settle {
+                let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                    if !sh.screenshot(path) { std.sys.Stdio.eprintln("vamp: could not save ${path}") }
+                }
+                break
+            }
+            r.wake_now()
+        }
+        let changed = false
+        let _ = r.with_window(ui.app.MAIN) { mut sh => changed = window_setup(mut app, mut sh) }
+        if changed {
+            if r.window(ui.app.MAIN) is .Some(info) {
+                app.window = info
+            }
+        }
+        if first && app.measured {
+            first = false
+            if opts.command is .Some(_) {
+                new_terminal(mut app, opts.command.clone(), std.sys.Clock.now())
+            } else {
+                start(mut app, std.sys.Clock.now())
+            }
+            changed = true
+        }
+        if app.measured && !first {
+            if watch_settings(mut app) {
+                changed = true
+            }
+            keep_saved(mut app, false)
+        }
+        if !keys_pressed && std.sys.Clock.now() - started > KEYS_AFTER_NS {
+            keys_pressed = true
+            if opts.keys is .Some(keys) {
+                for spec in keys.split(",") {
+                    if parse_keys(spec, mac) is .Some(chords) {
+                        for c in chords {
+                            press(mut app, c, std.sys.Clock.now())
+                        }
+                    }
+                }
+                changed = true
+            }
+        }
+        if refresh_status(mut app) {
+            changed = true
+        }
+        if app.fill is .Some(kind) {
+            app.fill = .None
+            fill_palette(mut app, kind)
+            changed = true
+        }
+        let secret_due = app.secret_until > 0 && std.sys.Clock.now() >= app.secret_until
+        if carry_out(mut app, mut sessions) || changed || app.out.len() > 0 || secret_due {
+            let _ = r.with_window(ui.app.MAIN) { mut sh => window_work(mut app, mut sessions, mut sh) }
+            r.invalidate(ui.app.MAIN)
+        }
+        if app.measured && !first && app.ws.front() is .None {
+            break
+        }
+    }
+    if app.measured {
+        keep_saved(mut app, true)
+    }
+    if !app.secret.is_empty() {
+        let _ = r.with_window(ui.app.MAIN) { mut sh => clear_secret(mut app, mut sh) }
+    }
+    Sessions.close_all(move sessions)
+    0u8
+}
+
+fn side_width(app: App) -> f32 {
+    if !app.sidebar { 0.0 } else if app.compact { SIDE_COMPACT } else { app.side_w }
+}
+
+fn pane_size(app: App) -> (f32, f32) {
+    let bar = if app.status_bar { STATUS_H } else { 0.0 }
+    (std.f32.max(app.window.w - side_width(app), 40.0), std.f32.max(app.window.h - bar, 40.0))
+}
+
+fn new_terminal(mut app: App, move command: Option<str>, now: u64) {
+    let id = app.next_id
+    app.next_id += 1u64
+    let cwd = match app.ws.project() {
+        .Some(p) => if p.folder.is_empty() { app.home.clone() } else { p.folder.clone() }
+        .None => app.home.clone()
+    }
+    let (w, h) = pane_size(app)
+    let size = app.metrics.grid_for(w, h)
+    let t = Term.new(id, app.metrics, app.font_size, cwd, size, app.theme.clone())
+    t.command = command.clone()
+    dress(app.settings, mut t, now)
+    app.terms.push(move t)
+    app.ws.add(id)
+    app.out.push(.Spawn { id, cwd: cwd.clone(), size, command })
+    shown_changed(mut app, now)
+}
+
+fn close_terminal(mut app: App, id: u64, now: u64) {
+    let .Some(i) = find(app, id) else { return }
+    let _ = app.terms.remove(i) catch { _ => return }
+    let next = if layout_of(app, id) is .Some(li) { app.layouts[li].remove(id) } else { Option<u64>.None }
+    app.ws.remove(id)
+    if next is .Some(n) {
+        app.ws.select_id(n)
+    }
+    let kept: Vec<Layout> = []
+    for l in std.mem.take(mut app.layouts) {
+        if l.ids().len() > 1u64 {
+            kept.push(l.clone())
+        }
+    }
+    app.layouts = move kept
+    resize_all(mut app, now)
+    remove_fd(mut app, id)
+    app.out.push(.Kill(id))
+    shown_changed(mut app, now)
+}
+
+/// Tells every terminal whether it is the one in front, and moves the keyboard to it.
+fn shown_changed(mut app: App, now: u64) {
+    let visible = visible_ids(app)
+    let ms = now / 1_000_000u64
+    for i in 0..app.terms.len() {
+        let shown = visible.contains(app.terms[i].id)
+        if shown != app.terms[i].watch.shown {
+            app.terms[i].watch = app.terms[i].watch.step(.Shown(shown), ms)
+        }
+        let focused = app.ws.front() == .Some(app.terms[i].id)
+        if focused != app.terms[i].pane.focused {
+            app.terms[i].input(.Focus(focused), now, mut app.out)
+        }
+    }
+    app.focus_pending = true
+}
+
+fn front_layout(app: App) -> Option<u64> {
+    let .Some(id) = app.ws.front() else { return .None }
+    layout_of(app, id)
+}
+
+fn layout_of(app: App, id: u64) -> Option<u64> {
+    for i in 0..app.layouts.len() {
+        if app.layouts[i].contains(id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The terminals in the window now: the one in front, and those split with it unless zoomed.
+fn visible_ids(app: App) -> Vec<u64> {
+    let .Some(id) = app.ws.front() else { return [] }
+    if !app.zoomed {
+        if front_layout(app) is .Some(li) {
+            return app.layouts[li].ids()
+        }
+    }
+    [id]
+}
+
+fn split(mut app: App, below: bool, now: u64) {
+    let .Some(at) = app.ws.front() else { return }
+    let id = app.next_id
+    if layout_of(app, at) is .None {
+        app.layouts.push(Layout.single(at))
+    }
+    if layout_of(app, at) is .Some(li) {
+        app.layouts[li].split(at, id, below)
+    }
+    app.zoomed = false
+    new_terminal(mut app, .None, now)
+    resize_all(mut app, now)
+}
+
+fn go(mut app: App, side: Side, now: u64) {
+    let .Some(id) = app.ws.front() else { return }
+    let .Some(li) = front_layout(app) else { return }
+    let (w, h) = pane_size(app)
+    if app.layouts[li].beside(id, side, w, h) is .Some(next) {
+        app.ws.select_id(next)
+        shown_changed(mut app, now)
+    }
+}
+
+fn grow(mut app: App, by: f32, now: u64) {
+    let .Some(id) = app.ws.front() else { return }
+    let .Some(li) = front_layout(app) else { return }
+    app.layouts[li].grow(id, by)
+    resize_all(mut app, now)
+}
+
+fn front_index(app: App) -> Option<u64> {
+    let .Some(id) = app.ws.front() else { return .None }
+    find(app, id)
+}
+
+fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Vamp", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size { w: app.open_w, h: app.open_h }, min: .Some(ui.Size { w: 320.0, h: 200.0 }) },
+    })
+    sh.on_change { info => .Resized(info) }
+    sh.on_quit(.Close)
+    if app.headless {
+        sh.frame()
+    }
+    for (id, fd) in app.fds {
+        sh.fd(fd, .PtyReady(id))
+    }
+    if front_index(app) is .Some(i) {
+        if app.terms[i].pane.next_animation_deadline_ns() is .Some(at) {
+            sh.at("tick", at, .Tick)
+        }
+    }
+    if app.status_bar && app.clock_next > 0 {
+        sh.at("clock", app.clock_next, .Tick)
+    }
+    if app.message_until > 0 {
+        sh.at("message", app.message_until, .Tick)
+    }
+    if app.secret_until > 0 {
+        sh.at("secret", app.secret_until, .Tick)
+    }
+    for (_, at) in app.enters {
+        sh.at("enter", at, .Tick)
+    }
+    if !app.hold.is_empty() {
+        sh.at("hold", app.hold_at, .Tick)
+    }
+}
+
+/// Updates the branch and the clock. Returns whether the bar changed.
+fn refresh_status(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let changed = false
+    let now = std.sys.Clock.now()
+    if front_index(app) is .Some(i) {
+        let cwd = app.terms[i].cwd.clone()
+        if cwd != app.branch_dir {
+            app.branch = git_branch(cwd) ?? ""
+            app.branch_dir = cwd
+            changed = true
+        }
+    }
+    if now >= app.clock_next {
+        let ts = std.time.Timestamp { ns: std.time.wall_ns() }
+        let text = match try std.time.local(ts) {
+            .Ok(dt) => std.time.format_civil(dt, "%H:%M")
+            .Err(_) => ""
+        }
+        if text != app.clock {
+            app.clock = text
+            changed = true
+        }
+        app.clock_next = now + CLOCK_EVERY_NS
+    }
+    if !app.enters.is_empty() {
+        let waiting: Vec<(u64, u64)> = []
+        for (id, at) in app.enters {
+            if now >= at {
+                app.out.push(.Send { id, bytes: std.bytes.Bytes.from_vec([13u8]) })
+            } else {
+                waiting.push((id, at))
+            }
+        }
+        app.enters = waiting
+    }
+    if app.message_until > 0 && now >= app.message_until {
+        app.message = ""
+        app.message_until = 0u64
+        changed = true
+    }
+    changed
+}
+
+fn draw(_id: ui.app.Main, app: App, mut v: ui.View<Msg>) {
+    let l = app.look
+    let root = v.style(ui.Style { bg: .Some(l.bg) })
+    v.stack("window", ui.Box.fill()) { mut v =>
+    v.col("frame", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+    v.row("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if app.sidebar {
+            draw_sidebar(app, mut v)
+        }
+        match app.ws.front() {
+            .Some(id) => {
+                let li = if app.zoomed { Option<u64>.None } else { front_layout(app) }
+                match li {
+                    .Some(li) => {
+                        let (w, h) = pane_size(app)
+                        let l = app.layouts[li]
+                        draw_node(app, l, l.root, w, h, mut v)
+                    }
+                    .None => draw_term(app, id, ui.Box.fill(), mut v)
+                }
+            }
+            .None => v.stack("empty", ui.Box.fill()) { mut v => v.decorative() }
+        }
+    }
+    if app.status_bar {
+        draw_status(app, mut v)
+    }
+    }
+    if app.palette is .Some(p) {
+        draw_palette(app, p, mut v)
+    }
+    }
+}
+
+fn draw_status(app: App, mut v: ui.View<Msg>) {
+    let l = app.look
+    let bar = v.style(ui.Style { bg: .Some(l.side), pad: ui.Insets.xy(12.0, 0.0) })
+    let text = label_style(mut v, l.text, 12.0, ui.FACE_MEDIUM)
+    let quiet = label_style(mut v, l.quiet, 12.0, ui.FACE_REGULAR)
+    v.row("status", ui.Box { w: .Fill, h: .Fixed(STATUS_H), align: .Center, gap: 14.0, style: bar }) { mut v =>
+        if app.ws.project() is .Some(p) {
+            let dot = v.style(ui.Style { bg: .Some(project_colour(p.colour)), radius: 3.0 })
+            v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot })
+            let term = match front_index(app) {
+                .Some(i) => app.terms[i].label(app.home)
+                .None => ""
+            }
+            v.text("where", "${p.name}  ›  ${term}", text)
+        }
+        if !app.branch.is_empty() {
+            v.text("branch", "⎇ ${app.branch}", quiet)
+        }
+        v.spacer("space", .Fill, .Fixed(0.0))
+        if !app.message.is_empty() {
+            v.text("message", app.message, text)
+        } else {
+            v.text("keys", hints(app), quiet)
+        }
+        v.text("clock", app.clock, quiet)
+    }
+}
+
+fn hints(app: App) -> str {
+    let parts: Vec<str> = []
+    for (action, name) in [("search", "Find"), ("new-shell", "New"), ("split-right", "Split"), ("hosts", "Hosts")] {
+        if app.keymap.keys_for(action) is .Some(keys) {
+            parts.push("${keys_label(keys.view_of(), app.mac)} ${name}")
+        }
+    }
+    std.text.join(parts, "   ")
+}
+
+const PALETTE_W: f32 = 560.0
+const PALETTE_ROWS: u64 = 12u64
+
+fn draw_palette(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let l = app.look
+    let veil = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0u32, 0.45)), pad: ui.Insets.xy(0.0, 80.0) })
+    let card = v.style(ui.Style { bg: .Some(l.side), radius: 10.0, border_w: 1.0, border: .Some(l.line), pad: ui.Insets.xy(8.0, 8.0) })
+    let field = v.style(ui.Style { bg: .Some(l.bg), radius: 6.0, pad: ui.Insets.xy(10.0, 8.0) })
+    let row = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, hover_bg: .Some(l.row_hover) })
+    let row_on = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, bg: .Some(l.row_on) })
+    let text = label_style(mut v, l.text, 14.0, ui.FACE_REGULAR)
+    let hint = label_style(mut v, l.quiet, 14.0, ui.FACE_REGULAR)
+    let name = label_style(mut v, l.text, 13.0, ui.FACE_MEDIUM)
+    let detail = label_style(mut v, l.quiet, 12.0, ui.FACE_REGULAR)
+    let shown = p.shown()
+    let first = if p.selected >= PALETTE_ROWS { p.selected + 1u64 - PALETTE_ROWS } else { 0u64 }
+    v.col("palette", ui.Box { w: .Fill, h: .Fill, align: .Center, style: veil }) { mut v =>
+        v.on_click(.PaletteClose)
+        v.col("card", ui.Box { w: .Fixed(PALETTE_W), gap: 4.0, style: card }) { mut v =>
+            v.on_input { move e =>
+                match e.kind {
+                    .Key { .. } | .Text { .. } => .Send(.PaletteKey(e))
+                    _ => .Pass
+                }
+            }
+            v.row("field", ui.Box { style: field }) { mut v =>
+                if p.query.is_empty() {
+                    v.text("q", p.title, hint)
+                } else {
+                    v.text("q", "${p.query}▏", text)
+                }
+            }
+            for k in first..std.num.min(first + PALETTE_ROWS, shown.len()) {
+                let it = p.items[shown[k]]
+                v.row_ix(k, ui.Box { align: .Center, gap: 10.0, style: if k == p.selected { row_on } else { row } }) { mut v =>
+                    v.on_click(.PaletteChoose(k))
+                    v.text("label", it.label, name)
+                    v.spacer("gap", .Fill, .Fixed(0.0))
+                    v.text("detail", it.detail, detail)
+                }
+            }
+        }
+    }
+}
+
+fn draw_term(app: App, id: u64, b: ui.Box, mut v: ui.View<Msg>) {
+    let .Some(i) = find(app, id) else { return }
+    let framed = app.ws.front() == .Some(id) && !app.zoomed && match layout_of(app, id) {
+        .Some(l) => app.layouts[l].ids().len() > 1
+        .None => false
+    }
+    v.stack(term_key(id), b) { mut v =>
+        ui.terminal.view_pane(app.terms[i].pane, mut v)
+        if framed {
+            let colour = match app.ws.project() {
+                .Some(p) => project_colour(p.colour)
+                .None => app.look.accent
+            }
+            let frame = v.style(ui.Style { border_w: 2.0, border: .Some(colour), overlay: true })
+            v.rect("frame", ui.Box { w: .Fill, h: .Fill, style: frame })
+        }
+    }
+    v.on_input { move e => .Send(.Event { id, e }) }
+}
+
+fn draw_node(app: App, l: Layout, n: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    match l.nodes[n] {
+        .Leaf(id) => draw_term(app, id, ui.Box.fixed(w, h), mut v)
+        .Split { below, share, a, b } => {
+            let line = v.style(ui.Style { bg: .Some(app.look.line) })
+            if below {
+                let ah = split_part(h, share)
+                v.col("split-${n}", ui.Box.fixed(w, h)) { mut v =>
+                    draw_node(app, l, a, w, ah, mut v)
+                    v.rect("line", ui.Box { w: .Fixed(w), h: .Fixed(DIVIDER), style: line })
+                    draw_node(app, l, b, w, std.f32.max(h - ah - DIVIDER, 0.0), mut v)
+                }
+            } else {
+                let aw = split_part(w, share)
+                v.row("split-${n}", ui.Box.fixed(w, h)) { mut v =>
+                    draw_node(app, l, a, aw, h, mut v)
+                    v.rect("line", ui.Box { w: .Fixed(DIVIDER), h: .Fixed(h), style: line })
+                    draw_node(app, l, b, std.f32.max(w - aw - DIVIDER, 0.0), h, mut v)
+                }
+            }
+        }
+    }
+}
+
+fn label_style(mut v: ui.View<Msg>, ink: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink), text_trim: .Cap })
+}
+
+/// What a terminal is called in the list: its own name, then its title, then its folder.
+pub fn Term.label(t: Term, home: str) -> str {
+    if !t.name.is_empty() {
+        return t.name.clone()
+    }
+    if !t.title.is_empty() {
+        return t.title.clone()
+    }
+    if !t.cwd.is_empty() {
+        if t.cwd == home {
+            return "~"
+        }
+        let parts = t.cwd.split("/")
+        let i = parts.len()
+        while i > 0 {
+            i -= 1u64
+            if !parts[i].is_empty() {
+                return parts[i].clone()
+            }
+        }
+    }
+    "Shell"
+}
+
+fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
+    let l = app.look
+    let w = side_width(app)
+    let side = v.style(ui.Style { bg: .Some(l.side), pad: ui.Insets.xy(6.0, 10.0) })
+    let row = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 6.0),
+        radius: 6.0,
+        hover_bg: .Some(l.row_hover),
+        pressed_bg: .Some(l.row_on),
+    })
+    let row_on = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 6.0, bg: .Some(l.row_on) })
+    let name = label_style(mut v, l.text, 13.0, ui.FACE_MEDIUM)
+    let project_name = label_style(mut v, l.quiet, 11.0, ui.FACE_SEMIBOLD)
+    let quiet = label_style(mut v, l.quiet, 12.0, ui.FACE_REGULAR)
+    let front = app.ws.front()
+    let rows = app.ws.rows()
+    v.col("sidebar", ui.Box { w: .Fixed(w), h: .Fill, gap: 2.0, style: side }) { mut v =>
+        for ri in 0..rows.len() {
+            let r = rows[ri]
+            match r {
+                .Project { project } => {
+                    let p = app.ws.projects[project]
+                    let dot = v.style(ui.Style { bg: .Some(project_colour(p.colour)), radius: 4.0 })
+                    v.row_ix(ri, ui.Box { align: .Center, gap: 8.0, style: row }) { mut v =>
+                        v.on_click(.Pick(r))
+                        v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot })
+                        if !app.compact {
+                            v.text("name", std.text.ascii_upper_str(p.name), project_name)
+                            if p.collapsed {
+                                let states: Vec<Activity> = []
+                                for id in p.terms {
+                                    if find(app, id) is .Some(i) {
+                                        states.push(app.terms[i].watch.activity)
+                                    }
+                                }
+                                let a = summary(states.view_of())
+                                if a != .Idle {
+                                    v.spacer("gap", .Fill, .Fixed(0.0))
+                                    v.text("state", a.label(), label_style(mut v, activity_colour(l, a), 11.0, ui.FACE_MEDIUM))
+                                }
+                            }
+                        }
+                    }
+                }
+                .Terminal { project, index } => {
+                    let id = app.ws.projects[project].terms[index]
+                    let .Some(ti) = find(app, id) else { continue }
+                    let t = app.terms[ti]
+                    let on = front == .Some(id)
+                    let a = if t.ended { Activity.Ended } else { t.watch.activity }
+                    v.row_ix(ri, ui.Box { align: .Center, gap: 8.0, style: if on { row_on } else { row } }) { mut v =>
+                        v.on_click(.Pick(r))
+                        v.text("n", "${index + 1u64}", quiet)
+                        if !app.compact {
+                            v.text("name", t.label(app.home), name)
+                            if a != .Idle {
+                                v.text("state", a.label(), label_style(mut v, activity_colour(l, a), 11.0, ui.FACE_MEDIUM))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match move msg {
+        .PtyReady(id) => app.out.push(.Read(id))
+        .Event { id, e } => event(mut app, id, e, now, mut cmds)
+        .Pick(r) => {
+            match r {
+                .Project { project } => {
+                    if app.ws.current == project {
+                        app.ws.toggle_collapsed(project)
+                    } else {
+                        app.ws.select(project, app.ws.projects[project].open)
+                    }
+                }
+                .Terminal { project, index } => app.ws.select(project, index)
+            }
+            shown_changed(mut app, now)
+        }
+        .Resized(info) => {
+            app.window = info
+            resize_all(mut app, now)
+        }
+        .Tick => {
+            for i in 0..app.terms.len() {
+                app.terms[i].tick(now, mut app.out)
+            }
+        }
+        .PaletteKey(e) => palette_key(mut app, e, now)
+        .PaletteChoose(k) => {
+            choose_at(mut app, k, now)
+        }
+        .PaletteClose => close_palette(mut app, now)
+        .Close => cmds.quit()
+    }
+    if !app.hold.is_empty() && now >= app.hold_at {
+        let action = std.mem.take(mut app.hold)
+        app.message = ""
+        app.message_until = 0u64
+        act(mut app, action, now)
+    }
+    for a in std.mem.take(mut app.later) {
+        match a {
+            "quit" => cmds.quit()
+            "full-screen" => cmds.fullscreen()
+            _ => {}
+        }
+    }
+    if app.focus_pending && app.palette is .Some(_) {
+        cmds.focus(ui.Id.root().child("window").child("palette").child("card"))
+        app.focus_pending = false
+    }
+    if app.focus_pending {
+        if app.ws.front() is .Some(id) {
+            let at = ui.Id.root().child("window").child("frame").child("root")
+            if !app.zoomed {
+                if front_layout(app) is .Some(li) {
+                    for k in app.layouts[li].path_to(id) {
+                        at = at.child(k)
+                    }
+                }
+            }
+            cmds.focus(at.child(term_key(id)))
+        }
+        app.focus_pending = false
+    }
+}
+
+fn event(mut app: App, id: u64, e: ui.InputEvent, now: u64, mut cmds: ui.Cmds<Msg>) {
+    if e.kind is .Down { .. } {
+        if app.ws.front() != .Some(id) {
+            app.ws.select_id(id)
+            shown_changed(mut app, now)
+        }
+    }
+    if !app.hold.is_empty() && (e.kind is .KeyUp { .. } || e.kind is .Mods) {
+        app.hold = ""
+    }
+    if e.kind is .Key { key, repeat } {
+        let c = chord_of(key, e.mods)
+        match app.keymap.lookup(app.pending.view_of(), c) {
+            .Action(action) => {
+                app.pending.clear()
+                if held(app, action) {
+                    if !repeat && app.hold.is_empty() {
+                        app.hold = action.clone()
+                        app.hold_at = now + HOLD_NS
+                        let keys = match app.keymap.keys_for(action) {
+                            .Some(k) => keys_label(k.view_of(), app.mac)
+                            .None => ""
+                        }
+                        app.message = "Hold ${keys} to ${std.text.ascii_lower_str(action_label(action))}"
+                        app.message_until = now + HOLD_NS + MESSAGE_NS
+                    }
+                    return
+                }
+                act(mut app, action, now)
+                return
+            }
+            .Prefix => {
+                app.pending.push(c)
+                return
+            }
+            .Nothing => {
+                if !app.pending.is_empty() {
+                    app.pending.clear()
+                    return
+                }
+            }
+        }
+    }
+    let .Some(i) = find(app, id) else { return }
+    if app.terms[i].ended {
+        if e.kind is .Key { key: .Enter, .. } {
+            restart(mut app, i, now)
+        }
+        return
+    }
+    let size = app.terms[i].pane.snap.size
+    if pane_input(e, app.metrics, size) is .Some(input) {
+        if input is .Key(_) || input is .Commit { .. } {
+            app.terms[i].watch = app.terms[i].watch.step(.Input, now / 1_000_000u64)
+        }
+        app.terms[i].input(input, now, mut app.out)
+    }
+}
+
+fn restart(mut app: App, i: u64, now: u64) {
+    let id = app.terms[i].id
+    app.terms[i].ended = false
+    app.terms[i].watch = app.terms[i].watch.step(.Restarted, now / 1_000_000u64)
+    let (w, h) = pane_size(app)
+    let size = app.metrics.grid_for(w, h)
+    app.out.push(.Spawn { id, cwd: app.terms[i].cwd.clone(), size, command: app.terms[i].command.clone() })
+}
+
+fn number_of(action: str, prefix: str) -> Option<u64> {
+    if !action.starts_with(prefix) {
+        return .None
+    }
+    .Some(std.num.parse_u64(action[prefix.len()..action.len()]) ?? 0u64)
+}
+
+/// Does what a shortcut names.
+fn act(mut app: App, action: str, now: u64) {
+    match action {
+        "new-shell" => new_terminal(mut app, .None, now)
+        "close-terminal" => {
+            if app.ws.front() is .Some(id) {
+                close_terminal(mut app, id, now)
+            }
+        }
+        "next-terminal" => { app.ws.step(1i64); shown_changed(mut app, now) }
+        "previous-terminal" => { app.ws.step(-1i64); shown_changed(mut app, now) }
+        "next-project" => { app.ws.step_project(1i64); shown_changed(mut app, now) }
+        "previous-project" => { app.ws.step_project(-1i64); shown_changed(mut app, now) }
+        "new-project" => {
+            app.ws.new_project("Project ${app.ws.projects.len() + 1u64}", "")
+            new_terminal(mut app, .None, now)
+        }
+        "search" => open_palette(mut app, .Search, now)
+        "hosts" => open_palette(mut app, .Hosts, now)
+        "new-tool" => {
+            if app.settings.tool.is_empty() {
+                open_palette(mut app, .Tools, now)
+            } else {
+                new_terminal(mut app, .Some(app.settings.tool.clone()), now)
+                if front_index(app) is .Some(i) {
+                    app.terms[i].watch = Watch.new(.Tool, true)
+                }
+            }
+        }
+        "shortcuts" => open_palette(mut app, .Shortcuts, now)
+        "links" => open_palette(mut app, .Links, now)
+        "commands" => open_palette(mut app, .Commands, now)
+        "rename" => {
+            if front_index(app) is .Some(i) {
+                app.palette = .Some(Palette { kind: .Rename, title: "Name this terminal", query: app.terms[i].name.clone() })
+                app.focus_pending = true
+            }
+        }
+        "rename-project" => {
+            if app.ws.project() is .Some(pr) {
+                app.palette = .Some(Palette { kind: .Rename, title: "Name this project", query: pr.name.clone(), before: "project" })
+                app.focus_pending = true
+            }
+        }
+        "project-folder" => {
+            if app.ws.project() is .Some(pr) {
+                app.palette = .Some(Palette { kind: .Rename, title: "Folder new terminals in this project open in", query: pr.folder.clone(), before: "folder" })
+                app.focus_pending = true
+            }
+        }
+        "project-colour" => {
+            let items: Vec<Item> = []
+            for c in 0..COLOUR_COUNT {
+                items.push(Item { label: colour_name(c), value: "colour:${c}" })
+            }
+            app.palette = .Some(Palette { kind: .Commands, title: "Colour this project", items })
+            app.focus_pending = true
+        }
+        "settings" => app.open_settings = true
+        "themes" => open_palette(mut app, .Themes, now)
+        "split-right" => split(mut app, false, now)
+        "split-down" => split(mut app, true, now)
+        "go-left" => go(mut app, .Left, now)
+        "go-right" => go(mut app, .Right, now)
+        "go-up" => go(mut app, .Up, now)
+        "go-down" => go(mut app, .Down, now)
+        "bigger-split" => grow(mut app, 0.05, now)
+        "smaller-split" => grow(mut app, -0.05, now)
+        "zoom-split" => { app.zoomed = !app.zoomed; shown_changed(mut app, now); resize_all(mut app, now) }
+        "toggle-status-bar" => { app.status_bar = !app.status_bar; resize_all(mut app, now) }
+        "toggle-projects" => { app.sidebar = !app.sidebar; resize_all(mut app, now) }
+        "compact-projects" => { app.compact = !app.compact; app.sidebar = true; resize_all(mut app, now) }
+        "wider-projects" => { app.side_w = std.f32.min(app.side_w + 20.0, SIDE_MAX); resize_all(mut app, now) }
+        "narrower-projects" => { app.side_w = std.f32.max(app.side_w - 20.0, SIDE_MIN); resize_all(mut app, now) }
+        "collapse-project" => app.ws.toggle_collapsed(app.ws.current)
+        "move-up" => app.ws.move_front(-1i64)
+        "move-down" => app.ws.move_front(1i64)
+        "move-project-up" => app.ws.move_project(-1i64)
+        "move-project-down" => app.ws.move_project(1i64)
+        "copy" => copy(mut app, false, now)
+        "copy-with-command" => copy(mut app, true, now)
+        "paste" => {
+            if app.ws.front() is .Some(id) {
+                app.out.push(.Paste(id))
+            }
+        }
+        "previous-command" => pick(mut app, .Previous, false)
+        "next-command" => pick(mut app, .Next, false)
+        "extend-previous" => pick(mut app, .Previous, true)
+        "extend-next" => pick(mut app, .Next, true)
+        "find" => to_front(mut app, .OpenFind, now)
+        "page-up" => scroll(mut app, -1i64, true, now)
+        "page-down" => scroll(mut app, 1i64, true, now)
+        "top" => scroll(mut app, -1_000_000i64, false, now)
+        "bottom" => scroll(mut app, 1_000_000i64, false, now)
+        "send-prefix" => {
+            if app.ws.front() is .Some(id) {
+                app.out.push(.Send { id, bytes: std.bytes.Bytes.from_vec([2u8]) })
+            }
+        }
+        "bigger" => set_font(mut app, app.font_size + 1.0, now)
+        "smaller" => set_font(mut app, std.f32.max(app.font_size - 1.0, 8.0), now)
+        "normal-size" => set_font(mut app, app.settings.normal_font_size.to_f32(), now)
+        "quit" | "full-screen" => app.later.push(action.clone())
+        _ => {
+            if action.starts_with("macro:") {
+                run_macro(mut app, action[6..action.len()].clone(), now)
+            } else if number_of(action, "terminal-") is .Some(n) {
+                app.ws.select_number(n)
+                shown_changed(mut app, now)
+            } else if number_of(action, "project-") is .Some(n) {
+                app.ws.select_project_number(n)
+                shown_changed(mut app, now)
+            }
+        }
+    }
+}
+
+fn to_front(mut app: App, input: ui.terminal.PaneInput, now: u64) {
+    if front_index(app) is .Some(i) {
+        app.terms[i].input(input, now, mut app.out)
+    }
+}
+
+fn pick(mut app: App, to: Move, extend: bool) {
+    if front_index(app) is .Some(i) {
+        app.terms[i].commands.select_in(mut app.terms[i].pane, to, extend)
+    }
+}
+
+/// Copies the highlighted commands, or the last one when nothing else is selected.
+fn copy(mut app: App, with_command: bool, now: u64) {
+    let .Some(i) = front_index(app) else { return }
+    let t = app.terms[i]
+    if !with_command && !t.commands.highlighted(t.pane.term) && t.pane.term.selection() is .Some(_) {
+        to_front(mut app, .Copy, now)
+        return
+    }
+    let text = t.commands.copy_text(t.pane.term, with_command)
+    if !text.is_empty() {
+        app.out.push(.Copy(move text))
+    }
+}
+
+/// Presses a key as if it came from the keyboard, for `--keys`.
+fn press(mut app: App, c: Chord, now: u64) {
+    match app.keymap.lookup(app.pending.view_of(), c) {
+        .Action(action) => {
+            app.pending.clear()
+            act(mut app, action, now)
+        }
+        .Prefix => app.pending.push(c)
+        .Nothing => app.pending.clear()
+    }
+}
+
+fn scroll(mut app: App, by: i64, pages: bool, now: u64) {
+    let .Some(i) = front_index(app) else { return }
+    let rows = app.terms[i].pane.snap.size.rows.to_i64()
+    let lines = if pages { by * std.num.max(rows - 1i64, 1i64) } else { by }
+    app.terms[i].input(.Scroll { delta_lines: lines, mods: vt.KeyMods {}, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 }, now, mut app.out)
+}
+
+fn set_font(mut app: App, size: f32, now: u64) {
+    app.font_size = size
+    app.remeasure = true
+}
+
+fn resize_all(mut app: App, now: u64) {
+    let (w, h) = pane_size(app)
+    let zoomed_id = if app.zoomed { app.ws.front() } else { Option<u64>.None }
+    for i in 0..app.terms.len() {
+        let id = app.terms[i].id
+        let (pw, ph) = (w, h)
+        if zoomed_id != .Some(id) {
+            if layout_of(app, id) is .Some(li) {
+                for p in app.layouts[li].places(w, h) {
+                    if p.id == id {
+                        pw = p.w
+                        ph = p.h
+                    }
+                }
+            }
+        }
+        app.terms[i].input(.Resize { width_pt: pw, height_pt: ph }, now, mut app.out)
+    }
+}
+
+fn find(app: App, id: u64) -> Option<u64> {
+    for i in 0..app.terms.len() {
+        if app.terms[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Carries out the effects that need only the processes, leaving the window's in `app.out`.
+/// Returns whether any terminal changed.
+fn carry_out(mut app: App, mut sessions: Sessions) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock } {
+    let changed = false
+    let rounds = 0u64
+    while has_process_work(app) && rounds < 8u64 {
+        rounds += 1u64
+        let now = std.sys.Clock.now()
+        let batch = std.mem.take(mut app.out)
+        for o in move batch {
+            match move o {
+                .Read(id) => {
+                    if find(app, id) is .Some(i) {
+                        if !sessions.read(id, mut app.terms[i], now, mut app.out) {
+                            app.terms[i].ended = true
+                            app.terms[i].watch = app.terms[i].watch.step(.Exited, now / 1_000_000u64)
+                            remove_fd(mut app, id)
+                        }
+                    }
+                    changed = true
+                }
+                .Send { id, bytes } => sessions.send(id, bytes.view_of())
+                .Resize { id, size, pixels } => sessions.resize(id, size, pixels)
+                .Spawn { id, cwd, size, command } => {
+                    sessions.kill(id)
+                    if sessions.spawn(id, cwd, size, command) {
+                        if sessions.fd(id) is .Some(fd) {
+                            app.fds.push((id, fd))
+                        }
+                    } else if find(app, id) is .Some(i) {
+                        app.terms[i].ended = true
+                    }
+                    changed = true
+                }
+                .Kill(id) => {
+                    sessions.kill(id)
+                    changed = true
+                }
+                other => app.out.push(move other)
+            }
+        }
+    }
+    if front_index(app) is .Some(i) {
+        changed = changed || app.terms[i].pane.dirty
+    }
+    changed
+}
+
+fn has_process_work(app: App) -> bool {
+    for o in app.out {
+        match o {
+            .Read(_) | .Send { .. } | .Resize { .. } | .Spawn { .. } | .Kill(_) => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+fn remove_fd(mut app: App, id: u64) {
+    let kept: Vec<(u64, i32)> = []
+    for (tid, fd) in app.fds {
+        if tid != id {
+            kept.push((tid, fd))
+        }
+    }
+    app.fds = move kept
+}
+
+/// Measures the font once the window exists, and again when the size changes, so the grid fits the real cell size.
+fn window_setup(mut app: App, mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    if app.measured && !app.remeasure {
+        return false
+    }
+    app.metrics = measure(sh, app.font_size)
+    for i in 0..app.terms.len() {
+        app.terms[i].pane.set_metrics(app.metrics, app.font_size)
+        app.terms[i].pane.color_emoji_icons = sh.has_cap(ui.CAP_ICONS)
+    }
+    if app.remeasure {
+        resize_all(mut app, std.sys.Clock.now())
+    }
+    app.measured = true
+    app.remeasure = false
+    true
+}
+
+fn window_work(mut app: App, mut sessions: Sessions, mut sh: ui.Window) needs {
+    ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process,
+} {
+    let batch = std.mem.take(mut app.out)
+    for o in move batch {
+        match move o {
+            .Copy(text) => {
+                let lines = text.split("\n").len()
+                let _ = sh.clipboard_write(text)
+                app.message = if lines == 1 { "Copied" } else { "${lines} lines copied" }
+                app.message_until = std.sys.Clock.now() + MESSAGE_NS
+            }
+            .Open(url) => ui.desktop.open_url(url) catch { _ => {} }
+            .Paste(id) => {
+                let text = sh.clipboard_read() ?? ""
+                let now = std.sys.Clock.now()
+                if find(app, id) is .Some(i) {
+                    if runs_at_once(app.terms[i], text) {
+                        app.held_paste = .Some((id, text))
+                        open_palette(mut app, .Confirm, now)
+                    } else {
+                        paste_into(mut app, i, text)
+                    }
+                }
+            }
+            .Macro { id, command, cwd, then, name } => macro_output(mut app, mut sh, id, command, cwd, then, name)
+            other => app.out.push(move other)
+        }
+    }
+    if app.secret_until > 0 && std.sys.Clock.now() >= app.secret_until {
+        clear_secret(mut app, mut sh)
+    }
+    let glass = app.settings.transparency > 0 && app.settings.blur
+    if glass != app.glass_on {
+        let knobs = if glass { ui.GlassKnobs.glass(.Regular, 0.0) } else { ui.GlassKnobs.off() }
+        let _ = sh.set_glass(knobs)
+        app.glass_on = glass
+    }
+    for i in 0..app.terms.len() {
+        if app.terms[i].pane.has_pending_media_sync() {
+            app.terms[i].pane.sync_gpu_media(mut sh)
+        }
+    }
+    let _ = carry_out(mut app, mut sessions)
+}
+
+fn measure(sh: ui.Window, size: f32) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let base = ui.terminal.CellMetrics.default_mono()
+    let sample = sh.measure_text("MMMMMMMMMM", size, ui.FACE_MONO, "")
+    let cell_w = if std.f32.is_finite(sample) && sample >= 20.0 { sample / 10.0 } else { base.cell_w }
+    match sh.font_metrics(size, ui.FACE_MONO) {
+        .Some(fm) => {
+            if fm.valid() && fm.line_h() >= 8.0 {
+                ui.terminal.CellMetrics { cell_w, cell_h: fm.line_h() * 1.12, ascent: fm.ascent, descent: fm.descent, ..base }
+            } else {
+                ui.terminal.CellMetrics { cell_w, ..base }
+            }
+        }
+        .None => ui.terminal.CellMetrics { cell_w, ..base }
+    }
+}
+
+/// How an action is named in Cmd+K and the shortcut list.
+fn action_label(action: str) -> str {
+    match action {
+        "new-shell" => "New terminal"
+        "new-tool" => "New AI terminal"
+        "hosts" => "Connect to a host"
+        "new-project" => "New project"
+        "rename" => "Rename terminal"
+        "close-terminal" => "Close terminal"
+        "split-right" => "Split right"
+        "split-down" => "Split down"
+        "zoom-split" => "Zoom split"
+        "toggle-projects" => "Show or hide the project list"
+        "compact-projects" => "Compact project list"
+        "collapse-project" => "Collapse or expand project"
+        "next-terminal" => "Next terminal"
+        "previous-terminal" => "Previous terminal"
+        "next-project" => "Next project"
+        "previous-project" => "Previous project"
+        "previous-command" => "Previous command"
+        "next-command" => "Next command"
+        "copy" => "Copy"
+        "copy-with-command" => "Copy with command"
+        "paste" => "Paste"
+        "commands" => "List commands"
+        "links" => "List links"
+        "search" => "Find anything"
+        "shortcuts" => "See every shortcut"
+        "settings" => "Settings"
+        "rename-project" => "Rename project"
+        "project-colour" => "Colour project"
+        "project-folder" => "Set project folder"
+        "themes" => "Choose a theme"
+        "bigger" => "Bigger text"
+        "smaller" => "Smaller text"
+        "normal-size" => "Normal text"
+        "full-screen" => "Full screen"
+        "toggle-status-bar" => "Show or hide the status bar"
+        "quit" => "Quit"
+        _ => ""
+    }
+}
+
+fn action_items(app: App) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let seen: Vec<str> = []
+    for b in app.keymap.bindings {
+        let name = action_label(b.action)
+        if name.is_empty() || seen.contains(b.action) {
+            continue
+        }
+        seen.push(b.action.clone())
+        items.push(Item { label: name, detail: keys_label(b.keys.view_of(), app.mac), value: "act:${b.action}" })
+    }
+    for (action, label) in [("themes", "Choose a theme"), ("rename-project", "Rename project"), ("project-colour", "Colour project"), ("project-folder", "Set project folder"), ("settings", "Settings")] {
+        if !seen.contains(action) {
+            items.push(Item { label: label.clone(), value: "act:${action}" })
+        }
+    }
+    items
+}
+
+fn terminal_items(app: App) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for p in app.ws.projects {
+        for i in 0..p.terms.len() {
+            if find(app, p.terms[i]) is .Some(ti) {
+                items.push(Item { label: app.terms[ti].label(app.home), detail: "${p.name} ${i + 1u64}", value: "term:${p.terms[i]}" })
+            }
+        }
+    }
+    items
+}
+
+fn host_items(app: App) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for h in app.hosts {
+        items.push(Item { label: h.name.clone(), detail: h.origin(), value: "host:${h.target}" })
+    }
+    items
+}
+
+fn tool_items(app: App) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for t in app.tools {
+        items.push(Item { label: t.name.clone(), detail: t.command.clone(), value: "tool:${t.command}" })
+    }
+    items
+}
+
+fn open_palette(mut app: App, kind: PaletteKind, now: u64) {
+    let title = match kind {
+        .Search => "Find a terminal, host or action"
+        .Hosts => "Connect to user@host:port, or choose a host"
+        .Themes => "Choose a theme"
+        .Tools => "Start an AI tool"
+        .Shortcuts => "Every shortcut"
+        .Links => "Open a link"
+        .Commands => "Find a command"
+        .Rename => ""
+        .Confirm => "Paste lines that will run as they arrive?"
+    }
+    let before = match kind {
+        .Themes => app.theme_name.clone()
+        _ => ""
+    }
+    app.palette = .Some(Palette { kind, title, before })
+    app.focus_pending = true
+    match kind {
+        .Search | .Hosts | .Tools => app.fill = .Some(kind)
+        _ => refill(mut app)
+    }
+}
+
+/// Fills the open palette from what the app already knows.
+fn refill(mut app: App) {
+    let kind = match app.palette {
+        .Some(p) => p.kind
+        .None => return
+    }
+    let items: Vec<Item> = match kind {
+        .Search => {
+            let all = terminal_items(app)
+            all.append_move(move host_items(app))
+            all.append_move(move tool_items(app))
+            all.append_move(move action_items(app))
+            all.append_move(move macro_items(app))
+            all
+        }
+        .Hosts => host_items(app)
+        .Tools => tool_items(app)
+        .Shortcuts => action_items(app)
+        .Links => link_items(app)
+        .Commands => command_items(app)
+        .Confirm => {
+            let lines = match app.held_paste {
+                .Some((_, text)) => line_count(text)
+                .None => 0u64
+            }
+            [Item { label: "Paste ${lines} lines", value: "paste:yes" }, Item { label: "Don't paste", value: "paste:no" }]
+        }
+        .Themes => {
+            let out: Vec<Item> = []
+            for name in theme_names() {
+                out.push(Item { label: name.clone(), value: "theme:${name}" })
+            }
+            out
+        }
+        _ => []
+    }
+    if app.palette is .Some(_) {
+        let p = std.mem.take(mut app.palette) ?? Palette { kind }
+        p.items = move items
+        if kind == .Themes {
+            for i in 0..p.items.len() {
+                if p.items[i].label == app.theme_name {
+                    p.selected = i
+                }
+            }
+        }
+        app.palette = .Some(move p)
+    }
+}
+
+/// Reads hosts and installed tools, which needs the file system and other programs.
+fn fill_palette(mut app: App, kind: PaletteKind) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if kind == .Search || kind == .Hosts {
+        let sources: Vec<hosts.Source> = if app.settings.host_sources.is_empty() { [.SshConfig, .KnownHosts] } else { app.settings.host_sources.clone() }
+        app.hosts = hosts.merge(hosts.read_all(sources.view_of()).view_of())
+    }
+    if kind == .Search || kind == .Tools {
+        app.tools = merge(app.settings.tools.view_of(), installed(std.sys.Env.var("PATH") ?? "").view_of())
+    }
+    refill(mut app)
+}
+
+fn close_palette(mut app: App, now: u64) {
+    if app.palette is .Some(p) {
+        if p.kind == .Themes && !p.before.is_empty() {
+            set_theme(mut app, p.before, now)
+        }
+    }
+    app.palette = .None
+    app.held_paste = .None
+    app.focus_pending = true
+}
+
+fn palette_key(mut app: App, e: ui.InputEvent, now: u64) {
+    let .Some(p) = std.mem.take(mut app.palette) else { return }
+    let p = p
+    let choose = false
+    let close = false
+    match e.kind {
+        .Text { text } => p.type_text(text)
+        .Key { key, .. } => {
+            match key {
+                .Escape => close = true
+                .Enter => choose = true
+                .Up => p.move_by(-1i64)
+                .Down => p.move_by(1i64)
+                .PageUp => p.move_by(-10i64)
+                .PageDown => p.move_by(10i64)
+                .Backspace => p.backspace()
+                .Space => p.type_text(" ")
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let kind = p.kind
+    let selected = p.selected
+    app.palette = .Some(move p)
+    if close {
+        close_palette(mut app, now)
+    } else if choose {
+        choose_at(mut app, selected, now)
+    } else if kind == .Themes {
+        if app.palette is .Some(p) {
+            if p.current() is .Some(it) {
+                set_theme(mut app, it.label, now)
+            }
+        }
+    }
+}
+
+fn choose_at(mut app: App, k: u64, now: u64) {
+    let .Some(p) = std.mem.take(mut app.palette) else { return }
+    app.focus_pending = true
+    if p.kind == .Rename {
+        let text = p.query.trim().clone()
+        let k = app.ws.current
+        match p.before {
+            "project" => { if !text.is_empty() && k < app.ws.projects.len() { app.ws.projects[k].name = text } }
+            "folder" => { if k < app.ws.projects.len() { app.ws.projects[k].folder = text } }
+            _ => { if front_index(app) is .Some(i) { app.terms[i].name = text } }
+        }
+        return
+    }
+    let shown = p.shown()
+    let value = match shown.get_cloned(k) {
+        .Some(i) => p.items[i].value.clone()
+        .None => ""
+    }
+    if value.is_empty() && p.kind == .Hosts {
+        if hosts.parse_target(p.query) is .Some(h) {
+            connect(mut app, h.target, now)
+        }
+        return
+    }
+    if p.kind == .Confirm {
+        if value == "paste:yes" {
+            if std.mem.take(mut app.held_paste) is .Some((id, text)) {
+                if find(app, id) is .Some(i) {
+                    paste_into(mut app, i, text)
+                }
+            }
+        }
+        app.held_paste = .None
+        return
+    }
+    if value.starts_with("colour:") {
+        let k = app.ws.current
+        if k < app.ws.projects.len() {
+            app.ws.projects[k].colour = std.num.parse_u64(value[7..value.len()]) ?? 0u64
+        }
+        return
+    }
+    if value.starts_with("cmd:") {
+        if front_index(app) is .Some(i) {
+            let key = std.num.parse_u64(value[4..value.len()]) ?? 0u64
+            app.terms[i].commands.select_in(mut app.terms[i].pane, .To(key), false)
+        }
+        return
+    }
+    if value.starts_with("term:") {
+        app.ws.select_id(std.num.parse_u64(value[5..value.len()]) ?? 0u64)
+        shown_changed(mut app, now)
+    } else if value.starts_with("host:") {
+        connect(mut app, value[5..value.len()].clone(), now)
+    } else if value.starts_with("tool:") {
+        new_terminal(mut app, .Some(value[5..value.len()].clone()), now)
+        if front_index(app) is .Some(i) {
+            app.terms[i].watch = Watch.new(.Tool, true)
+        }
+    } else if value.starts_with("theme:") {
+        set_theme(mut app, value[6..value.len()].clone(), now)
+        app.chosen_theme = app.theme_name.clone()
+    } else if value.starts_with("link:") {
+        app.out.push(.Open(value[5..value.len()].clone()))
+    } else if value.starts_with("act:") {
+        act(mut app, value[4..value.len()].clone(), now)
+    }
+}
+
+/// Single-quotes a word for `sh -c`, so a host name can never run anything.
+fn quoted(word: str) -> str {
+    let out = "'"
+    for ch in word.chars() {
+        if ch == std.text.Char(39u32) {
+            out.push("'\\''")
+        } else {
+            out.push_char(ch)
+        }
+    }
+    out.push("'")
+    out
+}
+
+fn connect(mut app: App, target: str, now: u64) {
+    let line = "exec ssh"
+    for w in hosts.ssh_args(target) {
+        line.push(" ")
+        line.push(quoted(w))
+    }
+    new_terminal(mut app, .Some(line), now)
+    if front_index(app) is .Some(i) {
+        app.terms[i].name = target.clone()
+    }
+}
+
+fn set_theme(mut app: App, name: str, now: u64) {
+    let .Some(t) = theme_named(name) else { return }
+    app.theme_name = name.clone()
+    app.theme = t.clone()
+    app.look = see_through(Look.from_theme(app.theme), app.settings)
+    let kind = background_kind(app.theme.bg)
+    for i in 0..app.terms.len() {
+        app.terms[i].pane.set_custom_theme(app.theme.clone(), kind)
+    }
+}
+
+const LINK_ROWS: u64 = 5_000u64
+
+fn openable(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")
+}
+
+/// The web and mail links in the terminal in front, newest first, each once.
+fn link_items(app: App) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let .Some(i) = front_index(app) else { return items }
+    let t = app.terms[i].pane.term
+    let lines: Vec<str> = []
+    let sb = t.scrollback_len()
+    let from = if sb > LINK_ROWS { sb - LINK_ROWS } else { 0u64 }
+    for r in from..sb {
+        lines.push(t.scrollback_row_text(r))
+    }
+    for r in 0..t.rows() {
+        lines.push(t.row_text(r))
+    }
+    let seen: Vec<str> = []
+    let k = lines.len()
+    while k > 0 {
+        k -= 1u64
+        let found: Vec<ui.terminal.DetectedLink> = []
+        ui.terminal.detect_links(lines[k], app.terms[i].cwd, mut found)
+        let n = found.len()
+        while n > 0 {
+            n -= 1u64
+            if found[n].target is .Url(url) {
+                if openable(url) && !seen.contains(url) {
+                    seen.push(url.clone())
+                    items.push(Item { label: url.clone(), value: "link:${url}" })
+                }
+            }
+        }
+    }
+    items
+}
+
+
+fn opens_of(s: Settings) -> Opens {
+    match s.opens {
+        "home" => .Home
+        "terminals" => .Terminals
+        "chosen" => .Chosen(s.start_projects.clone())
+        _ => .Projects
+    }
+}
+
+/// Brings back what was open, as the settings say, or opens a shell at home.
+fn start(mut app: App, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    app.restore_file = config_path() ?? ""
+    let history = history_dir() ?? ""
+    let r = open(app.restore_file, history, opens_of(app.settings), app.next_id, app.home)
+    app.restore_readable = r.readable
+    app.ws = r.workspace.clone()
+    app.layouts = r.layouts.clone()
+    app.next_id = r.next_id
+    app.sidebar = r.sidebar.shown
+    app.compact = r.sidebar.compact
+    if r.sidebar.width is .Some(w) {
+        app.side_w = std.f32.clamp(w, SIDE_MIN, SIDE_MAX)
+    }
+    if r.window is .Some(win) {
+        if win.w >= 320.0 && win.h >= 200.0 && app.settings.window == "last" {
+            app.open_w = win.w
+            app.open_h = win.h
+        }
+    }
+    let (w, h) = pane_size(app)
+    let size = app.metrics.grid_for(w, h)
+    for sp in r.spawns {
+        let t = Term.new(sp.id, app.metrics, app.font_size, sp.cwd, size, app.theme.clone())
+        t.name = sp.name.clone()
+        t.command = sp.command.clone()
+        t.watch = Watch.new(sp.kind, false)
+        dress(app.settings, mut t, now)
+        if !sp.history.is_empty() {
+            t.feed(sp.history.view_of(), now, mut app.out)
+        }
+        app.terms.push(move t)
+        app.out.push(.Spawn { id: sp.id, cwd: sp.cwd.clone(), size, command: sp.command.clone() })
+    }
+    if app.ws.front() is .None {
+        new_terminal(mut app, .None, now)
+    }
+    shown_changed(mut app, now)
+    resize_all(mut app, now)
+    app.saved_json = to_json(current_saved(app))
+}
+
+fn current_saved(app: App) -> Saved {
+    let sidebar = SavedSidebar { shown: app.sidebar, compact: app.compact, width: .Some(app.side_w) }
+    let window = SavedWindow { w: app.window.w, h: app.window.h }
+    snapshot(app.ws, app.terms, app.layouts, sidebar, .Some(window))
+}
+
+/// Writes what is open when it has changed, at most once a second. A file that could not be read is left alone.
+fn keep_saved(mut app: App, at_once: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if (!at_once && now < app.saved_checked + SAVE_EVERY_NS) || app.restore_file.is_empty() || !app.restore_readable {
+        return
+    }
+    app.saved_checked = now
+    let saved = current_saved(app)
+    let json = to_json(saved)
+    if json == app.saved_json {
+        return
+    }
+    save(app.restore_file, saved) catch { _ => return }
+    app.saved_json = json
+}
+
+fn apply_settings(mut app: App, s: Settings, now: u64) {
+    let size: f32 = s.font_size.to_f32()
+    if size != app.font_size {
+        app.font_size = size
+        app.remeasure = true
+    }
+    let k = Keymap.builtin(s.keymap, app.mac)
+    s.apply_keys(mut k, app.mac)
+    app.keymap = move k
+    app.status_bar = s.show_status_bar
+    app.sidebar = s.show_projects
+    app.compact = s.compact_projects
+    app.side_w = std.f32.clamp(s.project_width.to_f32() * app.font_size, SIDE_MIN, SIDE_MAX)
+    let name = s.theme_name(true)
+    if name != app.theme_name {
+        set_theme(mut app, name, now)
+    }
+    if !s.problems.is_empty() {
+        app.message = "Settings: ${s.problems[0]}"
+        app.message_until = now + MESSAGE_NS * 3u64
+    }
+    app.settings = s.clone()
+    for i in 0..app.terms.len() {
+        dress(app.settings, mut app.terms[i], now)
+    }
+    app.look = see_through(Look.from_theme(app.theme), app.settings)
+    resize_all(mut app, now)
+}
+
+/// Reloads the settings when their file changes, and writes back a theme picked from the menu.
+fn watch_settings(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if app.open_settings {
+        app.open_settings = false
+        if !(std.sys.Fs.exists(app.settings_file) ?? false) {
+            let dir = std.path.parent(app.settings_file) ?? ""
+            std.sys.Fs.make_dir_all(dir) catch { _ => {} }
+            std.sys.write_text(app.settings_file, "{\n}\n") catch { _ => {} }
+        }
+        app.out.push(.Open("file://${app.settings_file}"))
+    }
+    if !app.chosen_theme.is_empty() {
+        write_theme(app.settings_file, app.chosen_theme, true) catch { _ => {} }
+        app.chosen_theme = ""
+        app.settings_stamp = modified(app.settings_file)
+    }
+    if now < app.settings_checked + SETTINGS_EVERY_NS {
+        return false
+    }
+    app.settings_checked = now
+    if !changed_since(app.settings_file, app.settings_stamp) {
+        return false
+    }
+    app.settings_stamp = modified(app.settings_file)
+    apply_settings(mut app, load_settings(app.settings_file), now)
+    true
+}
+
+
+fn macro_items(app: App) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for m in app.settings.macros {
+        items.push(Item { label: m.name.clone(), detail: "Macro", value: "act:macro:${m.name}" })
+    }
+    items
+}
+
+fn run_macro(mut app: App, name: str, now: u64) {
+    let found: Option<Macro> = .None
+    for m in app.settings.macros {
+        if m.name == name {
+            found = .Some(m.clone())
+        }
+    }
+    let .Some(m) = found else {
+        app.message = "No macro called ${name}"
+        app.message_until = now + MESSAGE_NS
+        return
+    }
+    match m.then {
+        "here" => {
+            if front_index(app) is .Some(i) {
+                paste_into(mut app, i, m.command)
+                app.enters.push((app.terms[i].id, now + ENTER_AFTER_NS))
+            }
+        }
+        "open" => new_terminal(mut app, .Some(m.command.clone()), now)
+        _ => {
+            let (id, cwd) = match front_index(app) {
+                .Some(i) => (app.terms[i].id, app.terms[i].cwd.clone())
+                .None => (0u64, app.home.clone())
+            }
+            app.out.push(.Macro { id, command: m.command.clone(), cwd, then: m.then.clone(), name: m.name.clone() })
+        }
+    }
+}
+
+/// Runs a macro's command out of sight, with the user's shell, and does what the macro says with what it prints.
+fn macro_output(mut app: App, mut sh: ui.Window, id: u64, command: str, cwd: str, then: str, name: str) needs {
+    ui.WindowHost, std.sys.Process, std.sys.Env, std.sys.Clock,
+} {
+    let now = std.sys.Clock.now()
+    let c = std.sys.command(std.sys.Env.var("SHELL") ?? "/bin/sh")
+    c.args.push("-lc")
+    c.args.push(command.clone())
+    c.cwd = cwd.clone()
+    c.timeout_ns = MACRO_TIMEOUT_NS
+    let outs = std.sys.run_capture_batch([c], 1u64) catch { _ => [] }
+    let out = match outs.get_view(0) {
+        .Some(o) => std.text.from_utf8_lossy(o.stdout.view_of())
+        .None => ""
+    }
+    let text = out.trim_end().clone()
+    if text.is_empty() {
+        app.message = "${name} printed nothing"
+        app.message_until = now + MESSAGE_NS
+        return
+    }
+    match then {
+        "secret" => {
+            let _ = sh.clipboard_write(text)
+            app.secret = text
+            app.secret_until = now + SECRET_NS
+            app.message = "${name} copied for 45 seconds"
+        }
+        "type" => {
+            if find(app, id) is .Some(i) {
+                if runs_at_once(app.terms[i], text) {
+                    app.message = "${name} printed several lines, and this program would run each one, so nothing was typed"
+                } else {
+                    paste_into(mut app, i, text)
+                    app.message = ""
+                }
+            }
+        }
+        _ => {
+            let _ = sh.clipboard_write(text)
+            app.message = "${name} copied"
+        }
+    }
+    app.message_until = now + MESSAGE_NS
+}
+
+/// Clears a secret from the clipboard, unless something else has been copied since.
+fn clear_secret(mut app: App, mut sh: ui.Window) needs { ui.WindowHost } {
+    if (sh.clipboard_read() ?? "") == app.secret {
+        let _ = sh.clipboard_write("")
+    }
+    app.secret = ""
+    app.secret_until = 0u64
+}
+
+
+/// Types `text` into terminal `i` as a paste. Vamp asks first itself, so this skips the pane's own question.
+fn paste_into(mut app: App, i: u64, text: str) {
+    let bracketed = app.terms[i].pane.term.modes().bracketed_paste
+    let body = if bracketed { text.clone() } else { without_final_breaks(text) }
+    let out = std.bytes.Bytes.new()
+    vt.encode_paste_into(body, bracketed, mut out)
+    if out.len() > 0 {
+        app.out.push(.Send { id: app.terms[i].id, bytes: out })
+    }
+}
+
+fn without_final_breaks(text: str) -> str {
+    let end = text.len()
+    while end > 0 && (text.byte(end - 1) == 10u8 || text.byte(end - 1) == 13u8) {
+        end -= 1
+    }
+    text[0..end].clone()
+}
+
+fn line_count(text: str) -> u64 {
+    text.trim_end().split("\n").len()
+}
+
+/// Whether pasting `text` would run lines as they arrive: it has a line break and the program can't tell a paste from typing.
+fn runs_at_once(t: Term, text: str) -> bool {
+    let body = without_final_breaks(text)
+    let breaks = body.contains("\n") || body.contains("\r")
+    breaks && !t.pane.term.modes().bracketed_paste
+}
+
+
+/// Whether `action` waits for its keys to be held, so a stray press doesn't quit or close.
+fn held(app: App, action: str) -> bool {
+    match action {
+        "quit" => app.settings.hold_to_quit
+        "close-terminal" => app.settings.hold_to_close
+        _ => false
+    }
+}
+
+
+fn command_items(app: App) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let .Some(i) = front_index(app) else { return items }
+    let t = app.terms[i]
+    for run in t.commands.listed(t.pane.term, app.settings.newest_first) {
+        let detail = match run.status {
+            .Some(0i32) => "Done"
+            .Some(code) => "Failed (${code})"
+            .None => match run.finished { .Some(_) => "Done", .None => "Running" }
+        }
+        let label = if run.text.is_empty() { "(empty command)" } else { run.text.clone() }
+        items.push(Item { label, detail, value: "cmd:${run.key}" })
+    }
+    items
+}
+
+
+/// Applies the settings that belong to each terminal: cursor, Option as Alt and transparency.
+fn dress(s: Settings, mut t: Term, now: u64) {
+    t.pane.set_option_as_alt(match s.option_as_alt {
+        "left" => .Left
+        "right" => .Right
+        "both" => .Both
+        _ => .None
+    })
+    t.pane.cursor_blink_enabled = s.cursor_blink != "off"
+    t.pane.bg_alpha = 1.0 - s.transparency.to_f32() / 100.0
+    // vt has no default cursor shape, so Vamp sets one the way a program would; a program can still change it.
+    let steady = s.cursor_blink == "off"
+    let code: u64 = match s.cursor {
+        "underline" => if steady { 4 } else { 3 }
+        "bar" => if steady { 6 } else { 5 }
+        _ => if steady { 2 } else { 1 }
+    }
+    let ignored: Vec<Out> = []
+    t.feed(std.bytes.of_str("\x1b[${code} q").view_of(), now, mut ignored)
+}
+
+
+fn see_through(l: Look, s: Settings) -> Look {
+    if s.transparency == 0 {
+        return l
+    }
+    let a = 1.0 - s.transparency.to_f32() / 100.0
+    Look { bg: l.bg.with_alpha(a), side: l.side.with_alpha(a), ..l }
+}

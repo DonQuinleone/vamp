@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Vamp">
+  <title>Vamp</title>
+  <g fill="#F4ECE1">
+    <path d="M46 50H196C194 192 212 342 254 462C166 364 82 218 46 50Z"/>
+    <path d="M462 50C434 230 346 380 254 462C322 356 380 216 406 50Z"/>
+  </g>
+  <g fill="#FF3B4F">
+    <circle cx="430" cy="322" r="35"/>
+    <circle cx="430" cy="424" r="35"/>
+  </g>
+</svg>

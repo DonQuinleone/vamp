@@ -1,0 +1,75 @@
+namespace vamp
+
+fn key_press(ch: u32, m: ui.Mods) -> Chord {
+    chord_of(ui.KeyIn.Char { ch }, m)
+}
+
+test "Mod is Cmd on macOS and Ctrl+Shift on Linux" {
+    let mac = Keymap.builtin("standard", true)
+    let linux = Keymap.builtin("standard", false)
+    assert mac.lookup([], key_press('t', ui.Mods { cmd: true })) == .Action("new-shell")
+    assert linux.lookup([], key_press('t', ui.Mods { ctrl: true, shift: true })) == .Action("new-shell")
+    assert linux.lookup([], key_press('t', ui.Mods { ctrl: true })) == .Nothing
+}
+
+test "Mod+Shift is Ctrl+Alt+Shift on Linux" {
+    let linux = Keymap.builtin("standard", false)
+    assert linux.lookup([], key_press('t', ui.Mods { ctrl: true, opt: true, shift: true })) == .Action("new-tool")
+}
+
+test "letters match whatever their case" {
+    let mac = Keymap.builtin("standard", true)
+    assert mac.lookup([], key_press('T', ui.Mods { cmd: true, shift: true })) == .Action("new-tool")
+}
+
+test "a shifted symbol matches either way it arrives" {
+    let mac = Keymap.builtin("standard", true)
+    assert mac.lookup([], key_press(']', ui.Mods { cmd: true, shift: true })) == .Action("next-project")
+    assert mac.lookup([], key_press('}', ui.Mods { cmd: true, shift: true })) == .Action("next-project")
+    assert mac.lookup([], key_press('/', ui.Mods { cmd: true, shift: true })) == .Action("shortcuts")
+    assert mac.lookup([], key_press('/', ui.Mods { cmd: true })) == .Action("toggle-status-bar")
+}
+
+test "a plus key parses" {
+    assert parse_chord("Mod++", true) == .Some(Chord { key: .Char { ch: '+' }, cmd: true })
+    assert parse_chord("Ctrl+Mod+=", true) == .Some(Chord { key: .Char { ch: '=' }, cmd: true, ctrl: true })
+}
+
+test "platform bindings only apply on their platform" {
+    let mac = Keymap.builtin("standard", true)
+    let linux = Keymap.builtin("standard", false)
+    let f11 = chord_of(ui.KeyIn.F { n: 11u8 }, ui.Mods {})
+    assert linux.lookup([], f11) == .Action("full-screen")
+    assert mac.lookup([], f11) == .Nothing
+}
+
+test "the tmux prefix waits for the next key" {
+    let k = Keymap.builtin("tmux", true)
+    let prefix = key_press('b', ui.Mods { ctrl: true })
+    assert k.lookup([], prefix) == .Prefix
+    assert k.lookup([prefix], key_press('%', ui.Mods { shift: true })) == .Action("split-right")
+    assert k.lookup([prefix], key_press('3', ui.Mods {})) == .Action("terminal-3")
+    assert k.lookup([prefix], key_press('q', ui.Mods {})) == .Nothing
+}
+
+test "the standard set has no prefix" {
+    let k = Keymap.builtin("standard", true)
+    assert k.lookup([], key_press('b', ui.Mods { ctrl: true })) == .Nothing
+}
+
+test "settings can rebind and remove shortcuts" {
+    let k = Keymap.builtin("standard", true)
+    k.bind("Mod+P", "search", true)
+    k.unbind("Mod+J", true)
+    k.bind("F5", "macro:Bank password", true)
+    assert k.lookup([], key_press('p', ui.Mods { cmd: true })) == .Action("search")
+    assert k.lookup([], key_press('j', ui.Mods { cmd: true })) == .Nothing
+    assert k.lookup([], chord_of(ui.KeyIn.F { n: 5u8 }, ui.Mods {})) == .Action("macro:Bank password")
+}
+
+test "labels follow the platform" {
+    let c = parse_chord("Mod+Shift+T", true) ?? Chord { key: .Escape }
+    assert chord_label(c, true) == "⇧⌘T"
+    let l = parse_chord("Mod+Shift+T", false) ?? Chord { key: .Escape }
+    assert chord_label(l, false) == "Ctrl+Alt+Shift+T"
+}

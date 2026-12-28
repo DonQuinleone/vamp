@@ -1,0 +1,102 @@
+namespace vamp
+
+const WCAG_AA: f32 = 4.5
+
+fn contains(names: Vec<str>, want: str) -> bool {
+    for n in names {
+        if n == want {
+            return true
+        }
+    }
+    false
+}
+
+test "catalogue has more than 1300 themes and names agree with the count" {
+    assert theme_count() > 1300
+    assert theme_names().len() == theme_count()
+}
+
+test "every catalogue row decodes into a theme" {
+    for name in theme_names() {
+        assert theme_named(name) is .Some(_)
+    }
+}
+
+test "lookup ignores case and surrounding space" {
+    let a = theme_named("dracula")
+    let b = theme_named("  DRACULA ")
+    assert a is .Some(_)
+    assert a == b
+    assert theme_named("no such theme") is .None
+}
+
+test "dracula converts to the terminal theme with its colours" {
+    let t = theme_named("Dracula") ?? ui.terminal.Theme.dark()
+    assert t.bg == vt.Rgb { r: 0x28u8, g: 0x2au8, b: 0x36u8 }
+    assert t.fg == vt.Rgb { r: 0xf8u8, g: 0xf8u8, b: 0xf2u8 }
+    assert t.ansi[1] == vt.Rgb { r: 0xffu8, g: 0x55u8, b: 0x55u8 }
+    assert t.ansi[15] == vt.Rgb { r: 0xffu8, g: 0xffu8, b: 0xffu8 }
+    assert t.cursor_text == t.bg
+}
+
+test "link colour is readable on every kind of ground" {
+    for name in ["Dracula", "Vamp Light", "iTerm2 Solarized Light", "Nord"] {
+        let t = theme_named(name) ?? ui.terminal.Theme.dark()
+        assert ui.terminal.srgb_contrast_ratio(t.link_color, t.bg) >= WCAG_AA
+    }
+}
+
+test "filtering is a case-insensitive substring match" {
+    let hits = filter_names("SOLARIZED", .None)
+    assert hits.len() >= 2
+    assert contains(hits, "Solarized Dark Higher Contrast")
+    for h in hits {
+        assert lower(h).contains("solarized")
+    }
+    assert filter_names("", .None).len() == theme_count()
+    assert filter_names("zzzz-nothing", .None).len() == 0
+}
+
+test "kind filter keeps only matching grounds" {
+    let dark = filter_names("solarized", .Some(.Dark))
+    let light = filter_names("solarized", .Some(.Light))
+    assert contains(dark, "Solarized Dark Higher Contrast")
+    assert !contains(dark, "iTerm2 Solarized Light")
+    assert contains(light, "iTerm2 Solarized Light")
+    assert dark.len() + light.len() == filter_names("solarized", .None).len()
+}
+
+test "background kind follows WCAG contrast" {
+    assert background_kind(vt.Rgb { r: 0u8, g: 0u8, b: 0u8 }) == .Dark
+    assert background_kind(vt.Rgb { r: 255u8, g: 255u8, b: 255u8 }) == .Light
+    assert background_kind(vt.Rgb { r: 0x28u8, g: 0x2au8, b: 0x36u8 }) == .Dark
+    assert background_kind(vt.Rgb { r: 0xfdu8, g: 0xf6u8, b: 0xe3u8 }) == .Light
+    // Luminance 0.179 is where black and white text tie; just either side of it.
+    assert background_kind(vt.Rgb { r: 117u8, g: 117u8, b: 117u8 }) == .Dark
+    assert background_kind(vt.Rgb { r: 120u8, g: 120u8, b: 120u8 }) == .Light
+}
+
+test "middling brightness sits between clearly dark and clearly light" {
+    assert !is_middling(vt.Rgb { r: 0u8, g: 0u8, b: 0u8 })
+    assert !is_middling(vt.Rgb { r: 0x28u8, g: 0x2au8, b: 0x36u8 })
+    assert !is_middling(vt.Rgb { r: 255u8, g: 255u8, b: 255u8 })
+    assert !is_middling(vt.Rgb { r: 0xfdu8, g: 0xf6u8, b: 0xe3u8 })
+    assert is_middling(vt.Rgb { r: 128u8, g: 128u8, b: 128u8 })
+    assert is_middling(vt.Rgb { r: 0x20u8, g: 0x60u8, b: 0xa0u8 })
+}
+
+test "Vamp themes exist, differ in kind and keep text at WCAG AA" {
+    let names = theme_names()
+    assert names[0] == "Vamp Dark"
+    assert names[1] == "Vamp Light"
+    for (name, kind) in [("Vamp Dark", ui.terminal.ThemeKind.Dark), ("Vamp Light", ui.terminal.ThemeKind.Light)] {
+        let t = theme_named(name) ?? ui.terminal.Theme.dark()
+        assert background_kind(t.bg) == kind
+        assert !is_middling(t.bg)
+        assert ui.terminal.srgb_contrast_ratio(t.fg, t.bg) >= WCAG_AA
+        assert ui.terminal.srgb_contrast_ratio(t.cursor, t.bg) >= WCAG_AA
+        for c in t.ansi {
+            assert ui.terminal.srgb_contrast_ratio(c, t.bg) >= WCAG_AA
+        }
+    }
+}

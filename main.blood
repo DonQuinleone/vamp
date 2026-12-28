@@ -1,0 +1,24 @@
+namespace vamp
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.os.Libc,
+        pty.PtySys,
+        ui.terminal.KittyTransferSys,
+        ui.WindowHost,
+        ui.desktop.DesktopSys,
+    } {
+        provide { ui.desktop.Host.Live } {
+            std.sys.Process.ignore_sigpipe()
+            run(parse_options(std.os.args().view_of()))
+        }
+    }
+}

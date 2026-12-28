@@ -1,0 +1,44 @@
+namespace vamp
+
+fn sample() -> Palette {
+    Palette {
+        kind: .Search,
+        items: [
+            Item { label: "build", detail: "Home", value: "1" },
+            Item { label: "web1.example.com", detail: "Servers", value: "2" },
+            Item { label: "Logs", detail: "Servers", value: "3" },
+        ],
+    }
+}
+
+test "every word of the query must match, ignoring case" {
+    let p = sample()
+    p.type_text("serv lo")
+    assert p.shown() == [2u64]
+    p.backspace()
+    p.backspace()
+    assert p.shown() == [1u64, 2u64]
+}
+
+test "typing goes back to the first match" {
+    let p = sample()
+    p.move_by(2i64)
+    assert p.selected == 2u64
+    p.type_text("e")
+    assert p.selected == 0u64
+}
+
+test "the selection stays within the matches" {
+    let p = sample()
+    p.move_by(10i64)
+    assert p.current() is .Some(it) && it.value == "3"
+    p.move_by(-10i64)
+    assert p.current() is .Some(it) && it.value == "1"
+}
+
+test "backspace removes a whole character" {
+    let p = Palette { kind: .Rename, query: "café" }
+    p.backspace()
+    assert p.query == "caf"
+    assert p.shown().is_empty()
+}

@@ -1,0 +1,58 @@
+namespace vamp
+
+fn parent_dir(path: str) -> Option<str> {
+    let at = path.len()
+    while at > 1 && path.byte(at - 1u64) == 47u8 {
+        at -= 1u64
+    }
+    while at > 0 {
+        at -= 1u64
+        if path.byte(at) == 47u8 {
+            return if at == 0 { .Some("/") } else { .Some(path[0..at].clone()) }
+        }
+    }
+    .None
+}
+
+/// The branch checked out in the repository that holds `dir`, or the short commit when detached.
+/// Reads `.git/HEAD` itself instead of running git, so it is cheap enough for every change of folder.
+pub fn git_branch(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let at = dir.clone()
+    loop {
+        let dot = "${at}/.git"
+        let kind = match try std.sys.Fs.stat(dot) {
+            .Ok(st) => if st.kind is .Dir { 1u8 } else { 2u8 }
+            .Err(_) => 0u8
+        }
+        let head = if kind == 1u8 {
+            "${dot}/HEAD"
+        } else if kind == 2u8 {
+            let link = std.sys.Fs.read_text(dot) ?? ""
+            let line = link.trim()
+            if !line.starts_with("gitdir:") {
+                return .None
+            }
+            let gitdir = line[7..line.len()].trim().clone()
+            let base = if gitdir.starts_with("/") { gitdir } else { "${at}/${gitdir}" }
+            "${base}/HEAD"
+        } else {
+            ""
+        }
+        if !head.is_empty() {
+            let text = std.sys.Fs.read_text(head) ?? ""
+            let t = text.trim()
+            if t.starts_with("ref: refs/heads/") {
+                return .Some(t[16..t.len()].clone())
+            }
+            if t.len() >= 7 {
+                return .Some(t[0..7].clone())
+            }
+            return .None
+        }
+        let .Some(up) = parent_dir(at) else { return .None }
+        if up == at {
+            return .None
+        }
+        at = up
+    }
+}

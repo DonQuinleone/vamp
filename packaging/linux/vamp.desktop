@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Vamp
+GenericName=Terminal
+Comment=A keyboard-first terminal
+Exec=vamp
+Icon=vamp
+Terminal=false
+Categories=System;TerminalEmulator;Utility;
+Keywords=terminal;shell;console;command;
+StartupWMClass=vamp

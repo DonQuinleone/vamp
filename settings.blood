@@ -1,0 +1,561 @@
+namespace vamp
+
+/// One part of the status bar. `space` pushes what follows it to the right, and `command` shows the
+/// first line a command prints, every `every` seconds.
+@derive(Eq, Show)
+pub struct StatusPart {
+    pub id: str
+    pub name: str = ""
+    pub command: str = ""
+    pub every: u64 = 30
+}
+
+/// A command, and what becomes of what it prints: `copy`, `secret`, `type`, `here` or `open`.
+@derive(Eq, Show)
+pub struct Macro {
+    pub name: str
+    pub command: str
+    pub then: str = "copy"
+}
+
+/// A project to open at start-up when `opens` is `chosen`.
+@derive(Eq, Show)
+pub struct StartProject {
+    pub name: str
+    pub colour: u64 = 0
+    pub folder: str = ""
+}
+
+/// One entry of `keys.terminal`: a shortcut, and the action it runs, or `None` to remove it.
+@derive(Eq, Show)
+pub struct KeyOverride {
+    pub spec: str
+    pub action: Option<str> = .None
+}
+
+/// Everything in `settings.json`, with a default for each. A bad value keeps its default and adds a
+/// line to `problems`.
+pub struct Settings {
+    pub font: str = ""
+    pub font_size: f64 = 14.0
+    /// The size Cmd+0 goes back to.
+    pub normal_font_size: f64 = 14.0
+    /// `system`, `dark` or `light`.
+    pub theme_mode: str = "system"
+    pub dark_theme: str = "Vamp Dark"
+    pub light_theme: str = "Vamp Light"
+    /// How much of what is behind the window shows through, in per cent.
+    pub transparency: u64 = 0
+    pub blur: bool = true
+    /// `block`, `bar`, `underline` or `outline`.
+    pub cursor: str = "block"
+    /// `program`, `on` or `off`.
+    pub cursor_blink: str = "program"
+    /// `off`, `short` or `long`.
+    pub cursor_trail: str = "off"
+    /// `standard` or `tmux`.
+    pub keymap: str = "standard"
+    pub keys: Vec<KeyOverride> = []
+    pub keep_running: bool = false
+    /// `home`, `projects`, `terminals` or `chosen`.
+    pub opens: str = "projects"
+    /// `last`, `maximised` or `full-screen`.
+    pub window: str = "last"
+    pub start_projects: Vec<StartProject> = []
+    pub hold_to_quit: bool = true
+    pub hold_to_close: bool = true
+    pub mark_commands: bool = true
+    /// What follows `ssh`, or the name of a group or source, for hosts whose shells mark commands too.
+    pub marked_hosts: Vec<str> = []
+    pub host_sources: Vec<hosts.Source> = []
+    pub show_projects: bool = true
+    pub show_status_bar: bool = true
+    pub compact_projects: bool = false
+    /// In multiples of the label size.
+    pub project_width: f64 = 13.5
+    pub animations: bool = true
+    pub newest_first: bool = false
+    /// `none`, `left`, `right` or `both`; macOS only.
+    pub option_as_alt: str = "none"
+    pub status_parts: Vec<StatusPart> = default_status_parts()
+    pub macros: Vec<Macro> = []
+    pub tools: Vec<UserTool> = []
+    /// The name of the AI tool to open first.
+    pub tool: str = ""
+    pub problems: Vec<str> = []
+}
+
+/// Raised when the settings file exists but is not a JSON object, so it is left as it is.
+pub struct NotSettings {}
+
+/// Raised when a theme name is not in the catalogue.
+pub struct UnknownTheme {}
+
+/// One key to write back, with its new value.
+pub struct Change {
+    pub key: str
+    pub value: std.json.Value
+}
+
+const SMALLEST_TEXT: f64 = 6.0
+const LARGEST_TEXT: f64 = 200.0
+const NARROWEST: f64 = 8.0
+const WIDEST: f64 = 40.0
+const CLEAREST: u64 = 90u64
+
+const STATUS_IDS: [str; 8] = ["terminal", "branch", "folder", "host", "result", "time", "hints", "space"]
+
+fn default_status_parts() -> Vec<StatusPart> {
+    let out: Vec<StatusPart> = []
+    for id in ["terminal", "branch", "space", "hints", "time"] {
+        out.push(StatusPart { id: id.clone() })
+    }
+    out
+}
+
+/// `$XDG_CONFIG_HOME/vamp/settings.json`, or `~/.config/vamp/settings.json`.
+pub fn settings_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(dir) {
+        return std.path.join(dir, "vamp/settings.json")
+    }
+    std.path.join(std.sys.Env.var("HOME") ?? "", ".config/vamp/settings.json")
+}
+
+/// Reads the settings at `path`. A missing file gives the defaults, and so does one that cannot be
+/// read, with the reason in `problems`.
+pub fn load_settings(path: str) -> Settings needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+        return Settings {}
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => return failed("Settings file: cannot read $path")
+    }
+    Settings.parse(text)
+}
+
+/// Reads the settings from the usual place.
+pub fn load_default() -> Settings needs { std.sys.Fs, std.sys.Env } {
+    load_settings(settings_path())
+}
+
+/// When the file was last changed, in nanoseconds, or 0 when it is missing.
+pub fn modified(path: str) -> i64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0i64 }
+    st.modified.ns
+}
+
+/// Whether the file differs from when `stored` was read with `modified`, for hot reload.
+pub fn changed_since(path: str, stored: i64) -> bool needs { std.sys.Fs } {
+    modified(path) != stored
+}
+
+fn failed(move problem: str) -> Settings {
+    let s = Settings {}
+    s.problems.push(move problem)
+    s
+}
+
+/// Reads settings from JSON text. Unknown keys are ignored.
+pub fn Settings.parse(text: str) -> Settings {
+    if text.trim().is_empty() {
+        return Settings {}
+    }
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return failed("Settings file: not valid JSON")
+    }
+    if !root.is_object() {
+        return failed("Settings file: the top level must be an object")
+    }
+    let s = Settings {}
+    let p: Vec<str> = []
+    s.font = pick_text(root, "font", "", mut p)
+    s.font_size = pick_size(root, "fontSize", 14.0, SMALLEST_TEXT, LARGEST_TEXT, mut p)
+    s.normal_font_size = pick_size(root, "normalFontSize", 14.0, SMALLEST_TEXT, LARGEST_TEXT, mut p)
+    s.theme_mode = pick_choice(root, "theme", ["system", "dark", "light"], "system", mut p)
+    s.dark_theme = pick_theme(root, "darkTheme", "Vamp Dark", true, mut p)
+    s.light_theme = pick_theme(root, "lightTheme", "Vamp Light", false, mut p)
+    s.transparency = pick_percent(root, "transparency", mut p)
+    s.blur = pick_bool(root, "blur", true, mut p)
+    s.cursor = pick_choice(root, "cursor", ["block", "bar", "underline", "outline"], "block", mut p)
+    s.cursor_blink = pick_choice(root, "cursorBlink", ["program", "on", "off"], "program", mut p)
+    s.cursor_trail = pick_choice(root, "cursorTrail", ["off", "short", "long"], "off", mut p)
+    s.keymap = pick_keymap(root, mut p)
+    s.keys = pick_keys(root, mut p)
+    s.keep_running = pick_bool(root, "keepRunning", false, mut p)
+    s.opens = pick_choice(root, "opens", ["home", "projects", "terminals", "chosen"], "projects", mut p)
+    s.window = pick_choice(root, "window", ["last", "maximised", "full-screen"], "last", mut p)
+    s.start_projects = pick_start_projects(root, mut p)
+    s.hold_to_quit = pick_bool(root, "holdToQuit", true, mut p)
+    s.hold_to_close = pick_bool(root, "holdToClose", true, mut p)
+    s.mark_commands = pick_bool(root, "markCommands", true, mut p)
+    s.marked_hosts = pick_texts(root, "markedHosts", mut p)
+    s.host_sources = pick_host_sources(root, mut p)
+    s.show_projects = pick_bool(root, "showProjects", true, mut p)
+    s.show_status_bar = pick_bool(root, "showStatusBar", true, mut p)
+    s.compact_projects = pick_bool(root, "compactProjects", false, mut p)
+    s.project_width = pick_size(root, "projectWidth", 13.5, NARROWEST, WIDEST, mut p)
+    s.animations = pick_bool(root, "animations", true, mut p)
+    s.newest_first = pick_bool(root, "newestFirst", false, mut p)
+    s.option_as_alt = pick_choice(root, "optionAsAlt", ["none", "left", "right", "both"], "none", mut p)
+    s.status_parts = pick_status_parts(root, mut p)
+    s.macros = pick_macros(root, mut p)
+    s.tools = pick_tools(root, mut p)
+    s.tool = pick_text(root, "tool", "", mut p)
+    s.problems = move p
+    s
+}
+
+/// The theme to draw with. `system_dark` says what the system asks for, and counts only when
+/// `theme_mode` is `system`.
+pub fn Settings.is_dark(s: Settings, system_dark: bool) -> bool {
+    match s.theme_mode {
+        "dark" => true
+        "light" => false
+        _ => system_dark
+    }
+}
+
+pub fn Settings.theme_name(s: Settings, system_dark: bool) -> str {
+    if s.is_dark(system_dark) { s.dark_theme.clone() } else { s.light_theme.clone() }
+}
+
+/// Applies the key overrides, in the order written, so a later one wins.
+pub fn Settings.apply_keys(s: Settings, mut k: Keymap, mac: bool) {
+    for o in s.keys {
+        if o.action is .Some(action) {
+            k.bind(o.spec, action, mac)
+        } else {
+            k.unbind(o.spec, mac)
+        }
+    }
+}
+
+// Each reader below keeps the default for a missing or null key, and for a wrong one adds a problem.
+
+priv fn has(list: [str], want: str) -> bool {
+    for x in list {
+        if x == want { return true }
+    }
+    false
+}
+
+priv fn join(list: [str]) -> str {
+    let out = ""
+    for x in list {
+        if !out.is_empty() { out.push(", ") }
+        out.push(x)
+    }
+    out
+}
+
+priv fn wrong(key: str, wanted: str, fallback: str, mut p: Vec<str>) {
+    p.push("\"$key\" should be $wanted, so it stays $fallback")
+}
+
+priv fn present(root: std.json.Value, key: str) -> Option<view std.json.Value> {
+    if root.get_view(key) is .Some(v) {
+        if v.is_null() { return .None }
+        return .Some(v)
+    }
+    .None
+}
+
+priv fn pick_text(root: std.json.Value, key: str, fallback: str, mut p: Vec<str>) -> str {
+    let .Some(v) = present(root, key) else { return fallback.clone() }
+    if v.as_str() is .Some(text) { return text }
+    wrong(key, "text", "\"$fallback\"", mut p)
+    fallback.clone()
+}
+
+priv fn pick_bool(root: std.json.Value, key: str, fallback: bool, mut p: Vec<str>) -> bool {
+    let .Some(v) = present(root, key) else { return fallback }
+    if v.as_bool() is .Some(b) { return b }
+    wrong(key, "true or false", "$fallback", mut p)
+    fallback
+}
+
+priv fn pick_size(root: std.json.Value, key: str, fallback: f64, lo: f64, hi: f64, mut p: Vec<str>) -> f64 {
+    let .Some(v) = present(root, key) else { return fallback }
+    let .Some(n) = v.as_f64() else {
+        wrong(key, "a number", "$fallback", mut p)
+        return fallback
+    }
+    if n < lo || n > hi {
+        p.push("\"$key\" should be from $lo to $hi, so it is $fallback")
+        return fallback
+    }
+    n
+}
+
+priv fn pick_percent(root: std.json.Value, key: str, mut p: Vec<str>) -> u64 {
+    let .Some(v) = present(root, key) else { return 0u64 }
+    let .Some(n) = v.as_f64() else {
+        wrong(key, "a number", "0", mut p)
+        return 0u64
+    }
+    if n < 0.0 || n > CLEAREST.to_f64() {
+        p.push("\"$key\" should be from 0 to $CLEAREST, so it is 0")
+        return 0u64
+    }
+    n.to_u64()
+}
+
+priv fn pick_choice(root: std.json.Value, key: str, allowed: [str], fallback: str, mut p: Vec<str>) -> str {
+    let .Some(v) = present(root, key) else { return fallback.clone() }
+    if v.as_str() is .Some(text) && has(allowed, text) { return text }
+    let all = join(allowed)
+    wrong(key, "one of $all", fallback, mut p)
+    fallback.clone()
+}
+
+priv fn pick_keymap(root: std.json.Value, mut p: Vec<str>) -> str {
+    let .Some(v) = present(root, "keymap") else { return "standard" }
+    let name = v.as_str() ?? ""
+    if name == "standard" || name == "tmux" { return name }
+    if name == "vim" || name == "emacs" {
+        p.push("The \"$name\" keymap is gone, so \"keymap\" stays standard")
+    } else {
+        wrong("keymap", "standard or tmux", "standard", mut p)
+    }
+    "standard"
+}
+
+priv fn pick_theme(root: std.json.Value, key: str, fallback: str, dark: bool, mut p: Vec<str>) -> str {
+    let .Some(v) = present(root, key) else { return fallback.clone() }
+    let .Some(name) = v.as_str() else {
+        wrong(key, "a theme name", "\"$fallback\"", mut p)
+        return fallback.clone()
+    }
+    let .Some(theme) = theme_named(name) else {
+        p.push("Unknown theme \"$name\" in \"$key\", so it stays \"$fallback\"")
+        return fallback.clone()
+    }
+    if (background_kind(theme.bg) is .Dark) != dark {
+        let kind = if dark { "dark" } else { "light" }
+        p.push("\"$name\" is not a $kind theme, so \"$key\" stays \"$fallback\"")
+        return fallback.clone()
+    }
+    name
+}
+
+priv fn pick_texts(root: std.json.Value, key: str, mut p: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = present(root, key) else { return out }
+    let .List { items } = v else {
+        wrong(key, "a list of text", "empty", mut p)
+        return out
+    }
+    for x in items.view_of() {
+        if x.as_str() is .Some(text) { out.push(text) } else { p.push("\"$key\" holds something that is not text") }
+    }
+    out
+}
+
+priv fn text_in(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+priv fn pick_keys(root: std.json.Value, mut p: Vec<str>) -> Vec<KeyOverride> {
+    let out: Vec<KeyOverride> = []
+    let .Some(keys) = present(root, "keys") else { return out }
+    // The command-mode table is ignored with the rest of command mode.
+    let .Some(table) = present(keys, "terminal") else { return out }
+    let .Object { keys: specs, values } = table else {
+        wrong("keys.terminal", "an object", "empty", mut p)
+        return out
+    }
+    for i in 0..specs.len() {
+        let spec = specs[i].clone()
+        let valid = parse_keys(spec, true).is_some() || parse_keys(spec, false).is_some()
+        if !valid {
+            p.push("Unknown shortcut \"$spec\"")
+            continue
+        }
+        if values[i].is_null() {
+            out.push(KeyOverride { spec, action: .None })
+        } else if values[i].as_str() is .Some(action) && !action.is_empty() {
+            out.push(KeyOverride { spec, action: .Some(action) })
+        } else {
+            p.push("The shortcut \"$spec\" should name an action or be null")
+        }
+    }
+    out
+}
+
+priv fn pick_host_sources(root: std.json.Value, mut p: Vec<str>) -> Vec<hosts.Source> {
+    let out: Vec<hosts.Source> = []
+    let written = present(root, "hosts")
+    if written.is_none() {
+        return out
+    }
+    let .Some(.List { items }) = written else {
+        wrong("hosts", "a list", "empty", mut p)
+        return out
+    }
+    for x in items.view_of() {
+        if hosts.Source.from_json(x) is .Some(source) {
+            out.push(source)
+        } else {
+            let from = text_in(x, "from")
+            p.push("A host source in \"hosts\" is not understood: \"$from\"")
+        }
+    }
+    out
+}
+
+priv fn pick_status_parts(root: std.json.Value, mut p: Vec<str>) -> Vec<StatusPart> {
+    let .Some(v) = present(root, "statusParts") else { return default_status_parts() }
+    let .List { items } = v else {
+        wrong("statusParts", "a list", "the usual parts", mut p)
+        return default_status_parts()
+    }
+    let out: Vec<StatusPart> = []
+    for x in items.view_of() {
+        if x.as_str() is .Some(id) {
+            if has(STATUS_IDS, id) { out.push(StatusPart { id }) } else { p.push("Unknown status bar part \"$id\"") }
+        } else if x.is_object() {
+            let name = text_in(x, "name")
+            let command = text_in(x, "command")
+            if name.is_empty() || command.is_empty() {
+                p.push("A status bar command needs a name and a command")
+                continue
+            }
+            let every = 30u64
+            if x.get_view("every") is .Some(e) {
+                if e.as_u64() is .Some(n) && n >= 1u64 { every = n } else { p.push("\"every\" of status bar part \"$name\" should be a whole number of seconds") }
+            }
+            out.push(StatusPart { id: "command", name, command, every })
+        } else {
+            p.push("\"statusParts\" holds something that is neither a part nor a command")
+        }
+    }
+    out
+}
+
+priv fn pick_macros(root: std.json.Value, mut p: Vec<str>) -> Vec<Macro> {
+    let out: Vec<Macro> = []
+    let .Some(v) = present(root, "macros") else { return out }
+    let .List { items } = v else {
+        wrong("macros", "a list", "empty", mut p)
+        return out
+    }
+    let seen: Vec<str> = []
+    for x in items.view_of() {
+        let name = text_in(x, "name").trim().clone()
+        let command = text_in(x, "command").trim().clone()
+        if name.is_empty() || command.is_empty() {
+            p.push("A macro needs a name and a command")
+            continue
+        }
+        // Shortcuts find a macro by its name.
+        if seen.contains(name) {
+            p.push("There is more than one macro called \"$name\"")
+            continue
+        }
+        let then = text_in(x, "then")
+        if then.is_empty() {
+            then = "copy"
+        } else if !has(["copy", "secret", "type", "here", "open"], then) {
+            p.push("Macro \"$name\": \"then\" should be copy, secret, type, here or open, so it is copy")
+            then = "copy"
+        }
+        seen.push(name.clone())
+        out.push(Macro { name, command, then })
+    }
+    out
+}
+
+priv fn pick_tools(root: std.json.Value, mut p: Vec<str>) -> Vec<UserTool> {
+    let out: Vec<UserTool> = []
+    let .Some(v) = present(root, "tools") else { return out }
+    let .List { items } = v else {
+        wrong("tools", "a list", "empty", mut p)
+        return out
+    }
+    for x in items.view_of() {
+        let command = text_in(x, "command")
+        if command.trim().is_empty() {
+            p.push("A tool needs a command")
+            continue
+        }
+        out.push(UserTool { name: text_in(x, "name"), command, icon: text_in(x, "icon") })
+    }
+    out
+}
+
+priv fn pick_start_projects(root: std.json.Value, mut p: Vec<str>) -> Vec<StartProject> {
+    let out: Vec<StartProject> = []
+    let .Some(v) = present(root, "startProjects") else { return out }
+    let .List { items } = v else {
+        wrong("startProjects", "a list", "empty", mut p)
+        return out
+    }
+    for x in items.view_of() {
+        let name = text_in(x, "name").trim().clone()
+        if name.is_empty() {
+            p.push("A start-up project needs a name")
+            continue
+        }
+        let colour = 0u64
+        if x.get_view("colour") is .Some(c) { colour = c.as_u64() ?? 0u64 }
+        out.push(StartProject { name, colour, folder: text_in(x, "folder") })
+    }
+    out
+}
+
+/// Writes one setting, such as `theme`, and keeps every other key as it is. Formatting is not kept.
+/// A file that is not valid JSON is left alone and the call fails.
+pub fn write_setting(path: str, key: str, move value: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, NotSettings } {
+    let changes: Vec<Change> = [Change { key: key.clone(), value }]
+    write_changes(path, changes.view_of())?
+}
+
+/// Writes several settings at once; see `write_setting`.
+pub fn write_changes(path: str, changes: [Change]) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, NotSettings } {
+    let text = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path) catch { std.Malformed => fail NotSettings {}, _ => ? } } else { "" }
+    let next = std.json.object()
+    let done: Vec<str> = []
+    if !text.trim().is_empty() {
+        let root = std.json.Value.parse(text)?
+        let .Object { keys, values } = root else { fail NotSettings {} }
+        for i in 0..keys.len() {
+            let replaced = false
+            for c in changes {
+                if c.key == keys[i] && !done.contains(c.key) {
+                    next.push(c.key.clone(), c.value.clone())
+                    done.push(c.key.clone())
+                    replaced = true
+                } else if c.key == keys[i] {
+                    replaced = true
+                }
+            }
+            if !replaced { next.push(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    for c in changes {
+        if !done.contains(c.key) {
+            next.push(c.key.clone(), c.value.clone())
+            done.push(c.key.clone())
+        }
+    }
+    let out = std.json.format_pretty(next.finish().encode())?
+    out.push("\n")
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    // A new file renamed over the old one, so a crash never leaves half a settings file.
+    let scratch = "$path.tmp"
+    std.sys.write_text(scratch, out)?
+    std.sys.Fs.rename(scratch, path)?
+}
+
+/// Uses a theme from now on: it becomes the dark or the light theme, whichever it is, and the mode
+/// goes to that side if it was on the other. `system_dark` is what the system asks for now.
+pub fn write_theme(path: str, name: str, system_dark: bool) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, NotSettings, UnknownTheme } {
+    let .Some(theme) = theme_named(name) else { fail UnknownTheme {} }
+    let dark = background_kind(theme.bg) is .Dark
+    let current = load_settings(path)
+    let changes: Vec<Change> = [Change { key: if dark { "darkTheme" } else { "lightTheme" }, value: std.json.Value.Str { value: name.clone() } }]
+    if current.is_dark(system_dark) != dark {
+        changes.push(Change { key: "theme", value: std.json.Value.Str { value: if dark { "dark" } else { "light" } } })
+    }
+    write_changes(path, changes.view_of())?
+}

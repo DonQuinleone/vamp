@@ -1,0 +1,230 @@
+namespace vamp
+
+pub const COLOUR_COUNT: u64 = 8u64
+
+pub fn colour_name(i: u64) -> str {
+    match i % COLOUR_COUNT {
+        0 => "Crimson"
+        1 => "Amber"
+        2 => "Moss"
+        3 => "Teal"
+        4 => "Azure"
+        5 => "Violet"
+        6 => "Rose"
+        _ => "Slate"
+    }
+}
+
+pub struct Project {
+    pub key: u64
+    pub name: str
+    pub colour: u64 = 0u64
+    pub folder: str = ""
+    /// Terminal ids, in list order.
+    pub terms: Vec<u64> = []
+    /// Index into `terms` of the one that was open here last.
+    pub open: u64 = 0u64
+    pub collapsed: bool = false
+}
+
+/// One row of the project list.
+@derive(Copy, Eq, Show)
+pub enum Row {
+    Project { project: u64 }
+    Terminal { project: u64, index: u64 }
+}
+
+/// The projects and which terminal of which is in front. Holds ids only; terminals live in `App`.
+pub struct Workspace {
+    pub projects: Vec<Project> = []
+    pub current: u64 = 0u64
+    next_key: u64 = 1u64
+}
+
+pub fn Workspace.with_home(folder: str) -> Workspace {
+    let w = Workspace {}
+    w.new_project("Home", folder)
+    w
+}
+
+pub fn Workspace.new_project(mut w: Workspace, name: str, folder: str) {
+    let colour = w.projects.len() % COLOUR_COUNT
+    w.projects.push(Project { key: w.next_key, name: name.clone(), colour, folder: folder.clone() })
+    w.next_key += 1u64
+    w.current = w.projects.len() - 1u64
+}
+
+pub fn Workspace.project(w: Workspace) -> Option<view Project> {
+    w.projects.get_view(w.current)
+}
+
+/// The terminal in front, if the current project has one.
+pub fn Workspace.front(w: Workspace) -> Option<u64> {
+    let .Some(p) = w.projects.get_view(w.current) else { return .None }
+    p.terms.get_cloned(p.open)
+}
+
+/// Adds a terminal to the current project, after the one in front, and brings it to the front.
+pub fn Workspace.add(mut w: Workspace, id: u64) {
+    if w.projects.is_empty() {
+        w.new_project("Home", "")
+    }
+    let p = w.current
+    let at = if w.projects[p].terms.is_empty() { 0u64 } else { w.projects[p].open + 1u64 }
+    w.projects[p].terms.insert(at, id) catch { _ => w.projects[p].terms.push(id) }
+    w.projects[p].open = std.num.min(at, w.projects[p].terms.len() - 1u64)
+    w.projects[p].collapsed = false
+}
+
+/// Where a terminal is, as (project, index).
+pub fn Workspace.locate(w: Workspace, id: u64) -> Option<(u64, u64)> {
+    for p in 0..w.projects.len() {
+        for i in 0..w.projects[p].terms.len() {
+            if w.projects[p].terms[i] == id {
+                return .Some((p, i))
+            }
+        }
+    }
+    .None
+}
+
+/// Removes a terminal. The one before it in its project comes to the front, or the one after.
+pub fn Workspace.remove(mut w: Workspace, id: u64) {
+    let .Some((p, i)) = w.locate(id) else { return }
+    let _ = w.projects[p].terms.remove(i) catch { _ => return }
+    let n = w.projects[p].terms.len()
+    if n == 0 {
+        w.projects[p].open = 0u64
+    } else if w.projects[p].open >= i && w.projects[p].open > 0 {
+        w.projects[p].open = std.num.min(w.projects[p].open - 1u64, n - 1u64)
+    } else if w.projects[p].open >= n {
+        w.projects[p].open = n - 1u64
+    }
+}
+
+pub fn Workspace.select(mut w: Workspace, project: u64, index: u64) {
+    if project >= w.projects.len() {
+        return
+    }
+    w.current = project
+    if index < w.projects[project].terms.len() {
+        w.projects[project].open = index
+    }
+}
+
+pub fn Workspace.select_id(mut w: Workspace, id: u64) {
+    if w.locate(id) is .Some((p, i)) {
+        w.select(p, i)
+    }
+}
+
+fn wrap(at: u64, by: i64, n: u64) -> u64 {
+    if n == 0 {
+        return 0u64
+    }
+    let m = n.to_i64()
+    (((at.to_i64() + by) % m + m) % m).to_u64()
+}
+
+/// Steps through the terminals of the current project, going round at the ends.
+pub fn Workspace.step(mut w: Workspace, by: i64) {
+    let p = w.current
+    if p >= w.projects.len() {
+        return
+    }
+    w.projects[p].open = wrap(w.projects[p].open, by, w.projects[p].terms.len())
+}
+
+pub fn Workspace.step_project(mut w: Workspace, by: i64) {
+    w.current = wrap(w.current, by, w.projects.len())
+}
+
+/// Terminal `n` of the current project, counting from 1.
+pub fn Workspace.select_number(mut w: Workspace, n: u64) {
+    if n >= 1 {
+        w.select(w.current, n - 1u64)
+    }
+}
+
+pub fn Workspace.select_project_number(mut w: Workspace, n: u64) {
+    if n >= 1 && n <= w.projects.len() {
+        w.current = n - 1u64
+    }
+}
+
+/// Moves the terminal in front up or down its project.
+pub fn Workspace.move_front(mut w: Workspace, by: i64) {
+    let p = w.current
+    if p >= w.projects.len() {
+        return
+    }
+    let n = w.projects[p].terms.len()
+    let from = w.projects[p].open
+    let to_i = from.to_i64() + by
+    if n < 2 || to_i < 0 || to_i >= n.to_i64() {
+        return
+    }
+    let to = to_i.to_u64()
+    let id = w.projects[p].terms.remove(from) catch { _ => return }
+    w.projects[p].terms.insert(to, id) catch { _ => w.projects[p].terms.push(id) }
+    w.projects[p].open = to
+}
+
+pub fn Workspace.move_project(mut w: Workspace, by: i64) {
+    let n = w.projects.len()
+    let to_i = w.current.to_i64() + by
+    if n < 2 || to_i < 0 || to_i >= n.to_i64() {
+        return
+    }
+    let to = to_i.to_u64()
+    let p = w.projects.remove(w.current) catch { _ => return }
+    w.projects.insert(to, move p) catch { _ => {} }
+    w.current = to
+}
+
+/// Moves a terminal to the end of another project, and follows it there.
+pub fn Workspace.move_to_project(mut w: Workspace, id: u64, project: u64) {
+    if project >= w.projects.len() {
+        return
+    }
+    let .Some((p, _)) = w.locate(id) else { return }
+    if p == project {
+        return
+    }
+    w.remove(id)
+    w.projects[project].terms.push(id)
+    w.projects[project].open = w.projects[project].terms.len() - 1u64
+    w.current = project
+}
+
+pub fn Workspace.toggle_collapsed(mut w: Workspace, project: u64) {
+    if project < w.projects.len() {
+        w.projects[project].collapsed = !w.projects[project].collapsed
+    }
+}
+
+/// Closes a project and hands back its terminal ids so their processes can be ended.
+pub fn Workspace.close_project(mut w: Workspace, project: u64) -> Vec<u64> {
+    if project >= w.projects.len() {
+        return []
+    }
+    let p = w.projects.remove(project) catch { _ => return [] }
+    if w.current >= w.projects.len() && w.current > 0 {
+        w.current = w.projects.len() - 1u64
+    }
+    p.terms.clone()
+}
+
+/// The rows of the project list: each project, then its terminals unless it is collapsed.
+pub fn Workspace.rows(w: Workspace) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for p in 0..w.projects.len() {
+        rows.push(.Project { project: p })
+        if !w.projects[p].collapsed {
+            for i in 0..w.projects[p].terms.len() {
+                rows.push(.Terminal { project: p, index: i })
+            }
+        }
+    }
+    rows
+}

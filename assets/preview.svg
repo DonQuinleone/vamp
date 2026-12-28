@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" letter-spacing=".6">
+  <rect width="800" height="1000" fill="#F4ECE1"/>
+  <rect x="800" width="800" height="1000" fill="#140A0E"/>
+
+  <g fill="#9A8C8C">
+    <text x="56" y="64">Mark</text>
+    <text x="330" y="64">Lockup</text>
+    <text x="56" y="400">Wordmark</text>
+    <text x="330" y="400">Mark at 64, 32 and 16 px</text>
+    <text x="56" y="590">App icon at 256, 128, 64, 32 and 16 px</text>
+    <text x="856" y="64">Mark</text>
+    <text x="1130" y="64">Lockup</text>
+    <text x="856" y="400">Wordmark</text>
+    <text x="1130" y="400">Mark at 64, 32 and 16 px</text>
+    <text x="856" y="590">App icon at 256, 128, 64, 32 and 16 px</text>
+  </g>
+
+  <image href="logo/mark-light.svg" x="56" y="96" width="220" height="220"/>
+  <image href="logo/lockup-light.svg" x="330" y="134" width="414" height="135"/>
+  <image href="logo/wordmark-light.svg" x="56" y="430" width="216" height="80"/>
+  <image href="logo/mark-light.svg" x="330" y="430" width="64" height="64"/>
+  <image href="logo/mark-light.svg" x="426" y="462" width="32" height="32"/>
+  <image href="logo/mark-light.svg" x="490" y="478" width="16" height="16"/>
+  <image href="icon/png/vamp-256.png" x="56" y="620" width="256" height="256"/>
+  <image href="icon/png/vamp-128.png" x="344" y="748" width="128" height="128"/>
+  <image href="icon/png/vamp-64.png" x="504" y="812" width="64" height="64"/>
+  <image href="icon/png/vamp-32.png" x="600" y="844" width="32" height="32"/>
+  <image href="icon/png/vamp-16.png" x="664" y="860" width="16" height="16"/>
+
+  <image href="logo/mark-dark.svg" x="856" y="96" width="220" height="220"/>
+  <image href="logo/lockup-dark.svg" x="1130" y="134" width="414" height="135"/>
+  <image href="logo/wordmark-dark.svg" x="856" y="430" width="216" height="80"/>
+  <image href="logo/mark-dark.svg" x="1130" y="430" width="64" height="64"/>
+  <image href="logo/mark-dark.svg" x="1226" y="462" width="32" height="32"/>
+  <image href="logo/mark-dark.svg" x="1290" y="478" width="16" height="16"/>
+  <image href="icon/png/vamp-256.png" x="856" y="620" width="256" height="256"/>
+  <image href="icon/png/vamp-128.png" x="1144" y="748" width="128" height="128"/>
+  <image href="icon/png/vamp-64.png" x="1304" y="812" width="64" height="64"/>
+  <image href="icon/png/vamp-32.png" x="1400" y="844" width="32" height="32"/>
+  <image href="icon/png/vamp-16.png" x="1464" y="860" width="16" height="16"/>
+
+  <g font-size="11">
+    <rect x="56" y="920" width="100" height="28" rx="6" fill="#140A0E"/>
+    <rect x="166" y="920" width="100" height="28" rx="6" fill="#4A0A17"/>
+    <rect x="276" y="920" width="100" height="28" rx="6" fill="#D90F2B"/>
+    <rect x="386" y="920" width="100" height="28" rx="6" fill="#FF3B4F"/>
+    <rect x="496" y="920" width="100" height="28" rx="6" fill="#F4ECE1" stroke="#9A8C8C"/>
+    <rect x="606" y="920" width="100" height="28" rx="6" fill="#9A8C8C"/>
+    <g fill="#9A8C8C">
+      <text x="56" y="968">Night #140A0E</text>
+      <text x="166" y="968">Oxblood #4A0A17</text>
+      <text x="276" y="968">Blood #D90F2B</text>
+      <text x="386" y="968">Arterial #FF3B4F</text>
+      <text x="496" y="968">Bone #F4ECE1</text>
+      <text x="606" y="968">Ash #9A8C8C</text>
+    </g>
+  </g>
+</svg>

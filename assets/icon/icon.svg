@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="Vamp">
+  <title>Vamp</title>
+  <defs>
+    <path id="tile" d="M383.4 100L640.6 100C722.2 100 763 100 806.9 113.9C854.9 131.3 892.7 169.1 910.1 217.1C924 261 924 301.8 924 383.4L924 640.6C924 722.2 924 763 910.1 806.9C892.7 854.9 854.9 892.7 806.9 910.1C763 924 722.2 924 640.6 924L383.4 924C301.8 924 261 924 217.1 910.1C169.1 892.7 131.3 854.9 113.9 806.9C100 763 100 722.2 100 640.6L100 383.4C100 301.8 100 261 113.9 217.1C131.3 169.1 169.1 131.3 217.1 113.9C261 100 301.8 100 383.4 100Z"/>
+    <clipPath id="clip"><use href="#tile"/></clipPath>
+    <linearGradient id="night" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#47121F"/>
+      <stop offset=".55" stop-color="#250B13"/>
+      <stop offset="1" stop-color="#120608"/>
+    </linearGradient>
+    <radialGradient id="ember" cx="730" cy="700" r="470" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#D90F2B" stop-opacity=".7"/>
+      <stop offset=".45" stop-color="#8E0B1E" stop-opacity=".32"/>
+      <stop offset="1" stop-color="#4A0A17" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFD9D2" stop-opacity=".42"/>
+      <stop offset=".3" stop-color="#FFD9D2" stop-opacity=".05"/>
+      <stop offset="1" stop-color="#000" stop-opacity=".35"/>
+    </linearGradient>
+    <linearGradient id="bone" x1="0" y1="50" x2="0" y2="462" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFCF6"/>
+      <stop offset=".6" stop-color="#F4ECE1"/>
+      <stop offset="1" stop-color="#D6C6B4"/>
+    </linearGradient>
+    <linearGradient id="hollow" x1="46" y1="0" x2="220" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset=".45" stop-color="#7A5F5A" stop-opacity="0"/>
+      <stop offset="1" stop-color="#7A5F5A" stop-opacity=".38"/>
+    </linearGradient>
+    <radialGradient id="drop" cx=".36" cy=".3" r=".8">
+      <stop offset="0" stop-color="#FF7A84"/>
+      <stop offset=".35" stop-color="#F0203A"/>
+      <stop offset="1" stop-color="#A30A20"/>
+    </radialGradient>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="150%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="11"/>
+    </filter>
+    <filter id="glow" x="-150%" y="-80%" width="400%" height="260%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="16"/>
+    </filter>
+    <g id="fangs">
+      <path d="M46 50H196C194 192 212 342 254 462C166 364 82 218 46 50Z"/>
+      <path d="M462 50C434 230 346 380 254 462C322 356 380 216 406 50Z"/>
+    </g>
+    <g id="dots">
+      <circle cx="430" cy="322" r="35"/>
+      <circle cx="430" cy="424" r="35"/>
+    </g>
+  </defs>
+
+  <use href="#tile" y="12" fill="#000" opacity=".32" filter="url(#soft)"/>
+  <use href="#tile" fill="url(#night)"/>
+  <g clip-path="url(#clip)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#ember)"/>
+    <path stroke="#F4ECE1" stroke-opacity=".06" stroke-width="5" d="M100 283H924M100 413H924M100 543H924M100 673H924M100 803H924"/>
+  </g>
+  <use href="#tile" fill="none" stroke="url(#rim)" stroke-width="5" clip-path="url(#clip)"/>
+
+  <g transform="translate(179 195) scale(1.3)">
+    <use href="#dots" fill="#FF3B4F" opacity=".7" filter="url(#glow)"/>
+    <g fill="#000" opacity=".55" filter="url(#soft)" transform="translate(0 9)">
+      <use href="#fangs"/>
+      <use href="#dots"/>
+    </g>
+    <use href="#fangs" fill="url(#bone)"/>
+    <use href="#fangs" fill="url(#hollow)"/>
+    <use href="#dots" fill="url(#drop)"/>
+  </g>
+</svg>

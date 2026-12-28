@@ -1,0 +1,253 @@
+namespace vamp
+
+pub const DIVIDER: f32 = 1.0
+const SHARE_MIN: f32 = 0.1
+const SHARE_MAX: f32 = 0.9
+
+/// One node of a split layout: a terminal, or a split of two nodes, side by side or one above the other.
+@derive(Copy, Eq, Show)
+pub enum Node {
+    Leaf(u64)
+    /// `share` is the part of the room that `a` (left or top) gets.
+    Split { below: bool, share: f32, a: u64, b: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Side {
+    Left
+    Right
+    Up
+    Down
+}
+
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub id: u64
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// The terminals shown together, as a tree of splits kept in an arena.
+pub struct Layout {
+    pub nodes: Vec<Node> = []
+    pub root: u64 = 0u64
+}
+
+pub fn Layout.single(id: u64) -> Layout {
+    Layout { nodes: [Node.Leaf(id)] }
+}
+
+fn Layout.leaf_of(l: Layout, id: u64) -> Option<u64> {
+    for i in 0..l.nodes.len() {
+        if l.nodes[i] == .Leaf(id) && l.reachable(i) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn Layout.parent_of(l: Layout, n: u64) -> Option<u64> {
+    for i in 0..l.nodes.len() {
+        if l.nodes[i] is .Split { a, b, .. } {
+            if (a == n || b == n) && l.reachable(i) {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+fn Layout.reachable(l: Layout, n: u64) -> bool {
+    let at = n
+    loop {
+        if at == l.root {
+            return true
+        }
+        let found = false
+        for i in 0..l.nodes.len() {
+            if l.nodes[i] is .Split { a, b, .. } {
+                if a == at || b == at {
+                    at = i
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+}
+
+pub fn Layout.contains(l: Layout, id: u64) -> bool {
+    l.leaf_of(id) is .Some(_)
+}
+
+/// The terminals in the layout, left to right and top to bottom.
+pub fn Layout.ids(l: Layout) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = [l.root]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? 0u64
+        match l.nodes[n] {
+            .Leaf(id) => out.push(id)
+            .Split { a, b, .. } => {
+                stack.push(b)
+                stack.push(a)
+            }
+        }
+    }
+    out
+}
+
+/// Splits `at` in two, putting `id` to its right or below it.
+pub fn Layout.split(mut l: Layout, at: u64, id: u64, below: bool) {
+    let .Some(n) = l.leaf_of(at) else { return }
+    let a = l.nodes.len()
+    l.nodes.push(.Leaf(at))
+    let b = l.nodes.len()
+    l.nodes.push(.Leaf(id))
+    l.nodes[n] = .Split { below, share: 0.5, a, b }
+}
+
+/// Takes a terminal out; its neighbour takes its room. Returns the terminal that should come forward.
+pub fn Layout.remove(mut l: Layout, id: u64) -> Option<u64> {
+    let .Some(n) = l.leaf_of(id) else { return .None }
+    let .Some(p) = l.parent_of(n) else { return .None }
+    let .Split { a, b, .. } = l.nodes[p] else { return .None }
+    let other = if a == n { b } else { a }
+    l.nodes[p] = l.nodes[other]
+    l.compact()
+    l.first_leaf(p)
+}
+
+fn Layout.first_leaf(l: Layout, from: u64) -> Option<u64> {
+    let at = from
+    loop {
+        if at >= l.nodes.len() {
+            return .None
+        }
+        match l.nodes[at] {
+            .Leaf(id) => return .Some(id)
+            .Split { a, .. } => at = a
+        }
+    }
+}
+
+/// Drops nodes nothing points to any more, so the arena stays small.
+fn Layout.compact(mut l: Layout) {
+    let ids = l.ids()
+    let fresh = Layout {}
+    fresh.copy_from(l, l.root)
+    if fresh.nodes.len() > 0 && fresh.ids() == ids {
+        l.nodes = move fresh.nodes
+        l.root = fresh.root
+    }
+}
+
+fn Layout.copy_from(mut l: Layout, src: Layout, n: u64) -> u64 {
+    match src.nodes[n] {
+        .Leaf(id) => {
+            l.nodes.push(.Leaf(id))
+            l.nodes.len() - 1u64
+        }
+        .Split { below, share, a, b } => {
+            let at = l.nodes.len()
+            l.nodes.push(.Leaf(0u64))
+            let na = l.copy_from(src, a)
+            let nb = l.copy_from(src, b)
+            l.nodes[at] = .Split { below, share, a: na, b: nb }
+            at
+        }
+    }
+}
+
+/// Where each terminal goes in a room `w` by `h`, with a divider between neighbours.
+pub fn Layout.places(l: Layout, w: f32, h: f32) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let stack: Vec<(u64, f32, f32, f32, f32)> = [(l.root, 0.0, 0.0, w, h)]
+    while !stack.is_empty() {
+        let (n, x, y, pw, ph) = stack.pop() ?? (0u64, 0.0, 0.0, 0.0, 0.0)
+        match l.nodes[n] {
+            .Leaf(id) => out.push(Place { id, x, y, w: pw, h: ph })
+            .Split { below, share, a, b } => {
+                if below {
+                    let ah = split_part(ph, share)
+                    stack.push((b, x, y + ah + DIVIDER, pw, std.f32.max(ph - ah - DIVIDER, 0.0)))
+                    stack.push((a, x, y, pw, ah))
+                } else {
+                    let aw = split_part(pw, share)
+                    stack.push((b, x + aw + DIVIDER, y, std.f32.max(pw - aw - DIVIDER, 0.0), ph))
+                    stack.push((a, x, y, aw, ph))
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn split_part(room: f32, share: f32) -> f32 {
+    std.f32.max(((room - DIVIDER) * share).floor(), 0.0)
+}
+
+/// The terminal on one side of `id`, the one sharing the longest edge with it.
+pub fn Layout.beside(l: Layout, id: u64, side: Side, w: f32, h: f32) -> Option<u64> {
+    let places = l.places(w, h)
+    let found: Option<Place> = .None
+    for p in places {
+        if p.id == id {
+            found = .Some(p)
+        }
+    }
+    let .Some(me) = found else { return .None }
+    let best: Option<u64> = .None
+    let best_overlap: f32 = 0.0
+    for p in places {
+        if p.id == id {
+            continue
+        }
+        let touches = match side {
+            .Left => std.f32.abs(p.x + p.w + DIVIDER - me.x) < 0.5
+            .Right => std.f32.abs(me.x + me.w + DIVIDER - p.x) < 0.5
+            .Up => std.f32.abs(p.y + p.h + DIVIDER - me.y) < 0.5
+            .Down => std.f32.abs(me.y + me.h + DIVIDER - p.y) < 0.5
+        }
+        if !touches {
+            continue
+        }
+        let overlap = match side {
+            .Left | .Right => std.f32.min(me.y + me.h, p.y + p.h) - std.f32.max(me.y, p.y)
+            .Up | .Down => std.f32.min(me.x + me.w, p.x + p.w) - std.f32.max(me.x, p.x)
+        }
+        if overlap > best_overlap {
+            best_overlap = overlap
+            best = .Some(p.id)
+        }
+    }
+    best
+}
+
+/// Gives `id` more room (or less, for a negative `by`) by moving its nearest divider.
+pub fn Layout.grow(mut l: Layout, id: u64, by: f32) {
+    let .Some(n) = l.leaf_of(id) else { return }
+    let .Some(p) = l.parent_of(n) else { return }
+    if l.nodes[p] is .Split { below, share, a, b } {
+        let s = if a == n { share + by } else { share - by }
+        l.nodes[p] = .Split { below, share: std.f32.clamp(s, SHARE_MIN, SHARE_MAX), a, b }
+    }
+}
+
+/// The keys of the containers from the layout's root down to `id`'s leaf, as `draw` names them.
+pub fn Layout.path_to(l: Layout, id: u64) -> Vec<str> {
+    let .Some(n) = l.leaf_of(id) else { return [] }
+    let keys: Vec<str> = []
+    let at = n
+    while l.parent_of(at) is .Some(p) {
+        keys.push("split-${p}")
+        at = p
+    }
+    keys.reverse()
+    keys
+}
