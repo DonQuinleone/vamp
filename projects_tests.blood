@@ -1,0 +1,101 @@
+namespace vamp
+
+fn three() -> Workspace {
+    let w = Workspace.with_home("/home/example")
+    w.add(1u64)
+    w.add(2u64)
+    w.add(3u64)
+    w
+}
+
+test "new terminals open after the one in front" {
+    let w = three()
+    assert w.projects[0].terms == [1u64, 2u64, 3u64]
+    assert w.front() == .Some(3u64)
+    w.select(0u64, 0u64)
+    w.add(4u64)
+    assert w.projects[0].terms == [1u64, 4u64, 2u64, 3u64]
+    assert w.front() == .Some(4u64)
+}
+
+test "closing the front terminal brings the one before it forward" {
+    let w = three()
+    w.select(0u64, 1u64)
+    w.remove(2u64)
+    assert w.front() == .Some(1u64)
+    w.remove(1u64)
+    assert w.front() == .Some(3u64)
+    w.remove(3u64)
+    assert w.front() == .None
+}
+
+test "closing a terminal behind the front one keeps the front" {
+    let w = three()
+    w.remove(1u64)
+    assert w.front() == .Some(3u64)
+}
+
+test "stepping goes round at the ends" {
+    let w = three()
+    w.step(1i64)
+    assert w.front() == .Some(1u64)
+    w.step(-1i64)
+    assert w.front() == .Some(3u64)
+}
+
+test "numbers count from one and ignore terminals that do not exist" {
+    let w = three()
+    w.select_number(1u64)
+    assert w.front() == .Some(1u64)
+    w.select_number(9u64)
+    assert w.front() == .Some(1u64)
+}
+
+test "moving a terminal keeps it in front" {
+    let w = three()
+    w.select(0u64, 0u64)
+    w.move_front(1i64)
+    assert w.projects[0].terms == [2u64, 1u64, 3u64]
+    assert w.front() == .Some(1u64)
+    w.move_front(-5i64)
+    assert w.projects[0].terms == [2u64, 1u64, 3u64]
+}
+
+test "a terminal moved to another project is followed there" {
+    let w = three()
+    w.new_project("Work", "/srv/example")
+    w.move_to_project(2u64, 1u64)
+    assert w.projects[0].terms == [1u64, 3u64]
+    assert w.projects[1].terms == [2u64]
+    assert w.current == 1u64 && w.front() == .Some(2u64)
+}
+
+test "each project remembers its own terminal" {
+    let w = three()
+    w.select(0u64, 0u64)
+    w.new_project("Work", "")
+    w.add(7u64)
+    w.step_project(1i64)
+    assert w.front() == .Some(1u64)
+    w.step_project(1i64)
+    assert w.front() == .Some(7u64)
+}
+
+test "collapsed projects hide their terminal rows" {
+    let w = three()
+    w.new_project("Work", "")
+    w.add(7u64)
+    w.toggle_collapsed(0u64)
+    let rows = w.rows()
+    assert rows == [Row.Project { project: 0u64 }, Row.Project { project: 1u64 }, Row.Terminal { project: 1u64, index: 0u64 }]
+}
+
+test "project colours cycle through the palette" {
+    let w = Workspace {}
+    for i in 0..10u64 {
+        w.new_project("P${i}", "")
+    }
+    assert w.projects[0].colour == 0u64
+    assert w.projects[8].colour == 0u64
+    assert w.projects[9].colour == 1u64
+}
