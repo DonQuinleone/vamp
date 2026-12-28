@@ -54,3 +54,12 @@ test "host sources go back to JSON as they were read" {
     assert drafted_source(7u64, "", "", "lab-hosts") is .None
     assert drafted_source(2u64, " ~/infra ", "", "") == .Some(hosts.Source.Ansible("~/infra"))
 }
+
+test "a status bar part is taken out or added at the end, and commands stay" {
+    let parts = [StatusPart { id: "terminal" }, StatusPart { id: "command", name: "Load", command: "uptime", every: 10u64 }, StatusPart { id: "time" }]
+    let without = parts_toggled(parts, "time")
+    assert without.len() == 2u64 && without[0].as_str() == .Some("terminal")
+    assert std.json.encode(without[1]) == "{\"name\":\"Load\",\"command\":\"uptime\",\"every\":10}"
+    let with = parts_toggled(parts, "branch")
+    assert with.len() == 4u64 && with[3].as_str() == .Some("branch")
+}

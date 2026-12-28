@@ -1,0 +1,164 @@
+namespace vamp
+
+// The child reads one source with its own time limit; this one only catches a child that hangs.
+const LOOKUP_TIMEOUT_NS: u64 = 30_000_000_000u64
+const LOOKUP_READ_CAP: u64 = 65_536u64
+
+/// Whether a source is a file, read at once, rather than a program the window must not wait for.
+pub fn reads_at_once(s: hosts.Source) -> bool {
+    s is .SshConfig || s is .KnownHosts
+}
+
+/// Puts `r` in place of the last report of its source, or adds it. Returns what to tell the user:
+/// the source's error, unless it said the same last time.
+pub fn keep_report(mut cache: Vec<hosts.Report>, move r: hosts.Report) -> Option<str> {
+    let said: Option<str> = match r.error {
+        .Some(e) => .Some("${r.label}: $e")
+        .None => .None
+    }
+    for i in 0..cache.len() {
+        if cache[i].label == r.label {
+            let same = cache[i].error == r.error
+            cache[i] = move r
+            return if same { .None } else { said }
+        }
+    }
+    cache.push(move r)
+    said
+}
+
+/// The hosts of `sources` in their order, from the reports read so far.
+pub fn gathered(sources: [hosts.Source], cache: [hosts.Report]) -> Vec<hosts.Host> {
+    let reports: Vec<hosts.Report> = []
+    for s in sources {
+        let label = s.label()
+        for r in cache {
+            if r.label == label { reports.push(r.clone()) }
+        }
+    }
+    hosts.merge(reports.view_of())
+}
+
+/// Reads the reports a child printed, labelled as the source it was asked for.
+pub fn lookup_reports(label: str, text: str) -> hosts.Report {
+    let got: Option<Vec<hosts.Report>> = try { .Some(std.json.decode<Vec<hosts.Report>>(text)?) } catch { _ => .None }
+    let .Some(reports) = got else { return hosts.Report { label: label.clone(), error: .Some("Cannot be read") } }
+    let .Some(r) = reports.get_cloned(0) else { return hosts.Report { label: label.clone(), error: .Some("Cannot be read") } }
+    hosts.Report { label: label.clone(), hosts: r.hosts.clone(), error: r.error.clone() }
+}
+
+/// `vamp --list-hosts SOURCE`: reads one entry of the `hosts` setting and prints its report.
+pub fn list_hosts(json: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let parsed: Option<hosts.Source> = try { hosts.Source.from_json(std.json.Value.parse(json)?) } catch { _ => .None }
+    let .Some(source) = parsed else {
+        std.sys.Stdio.eprintln("vamp: not a host source: $json")
+        return 2u8
+    }
+    let sources: Vec<hosts.Source> = [source]
+    let text = std.json.encode(hosts.read_all(sources.view_of()))
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of()) catch { _ => return 1u8 }
+    0u8
+}
+
+/// Children reading host sources in the background, each in a terminal of its own so the window
+/// can wait on it as it waits on its shells.
+pub struct Lookups {
+    labels: Vec<str> = []
+    until: Vec<u64> = []
+    out: Vec<std.bytes.Bytes> = []
+    live: Vec<Option<ui.terminal.LocalSession>> = []
+}
+
+/// Whether a child is already reading the source called `label`.
+pub fn Lookups.has(l: Lookups, label: str) -> bool { l.labels.contains(label) }
+
+/// Starts a child reading `s`. Returns the report to keep instead when no child can start.
+pub fn Lookups.start(mut l: Lookups, s: hosts.Source, home: str, now: u64) -> Option<hosts.Report> needs {
+    pty.PtySys, std.os.Libc, std.sys.Process,
+} {
+    let label = s.label()
+    let res: Result<ui.terminal.LocalSession, std.sys.IoError> = try {
+        let program = std.sys.Process.self_path()?
+        let args: Vec<str> = ["--list-hosts", s.to_json().encode()]
+        Result.Ok(ui.terminal.LocalSession.spawn(program, args.view_of(), home, vt.GridSize { rows: 24, cols: 200 })?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match move res {
+        .Ok(session) => {
+            l.labels.push(label)
+            l.until.push(now + LOOKUP_TIMEOUT_NS)
+            l.out.push(std.bytes.Bytes.with_capacity(LOOKUP_READ_CAP))
+            l.live.push(.Some(move session))
+            .None
+        }
+        .Err(e) => .Some(hosts.Report { label, error: .Some(e.kind.message()) })
+    }
+}
+
+/// What the window waits on: each child's descriptor and when to give up on it.
+pub fn Lookups.waits(l: Lookups) -> Vec<(i32, u64)> {
+    let out: Vec<(i32, u64)> = []
+    for i in 0..l.live.len() {
+        if l.live[i] is .Some(session) {
+            if session.wait_handle().as_raw_fd() is .Some(fd) { out.push((fd, l.until[i])) }
+        }
+    }
+    out
+}
+
+/// Reads what the children have written without waiting, and returns the reports of those done.
+pub fn Lookups.collect(mut l: Lookups, now: u64) -> Vec<hosts.Report> needs { pty.PtySys, std.os.Libc } {
+    let done: Vec<hosts.Report> = []
+    let i = 0u64
+    while i < l.live.len() {
+        let finished = false
+        let late = now >= l.until[i]
+        let slot = std.mem.take(mut l.live[i])
+        if move slot is .Some(session) {
+            loop {
+                let got = session.poll_read(mut l.out[i]) catch { _ => ui.terminal.PollRead.Eof }
+                match got {
+                    .Ready(_) => {}
+                    .Pending => break
+                    .Eof => {
+                        finished = true
+                        break
+                    }
+                }
+            }
+            if finished {
+                let _ = session.close()
+                done.push(lookup_reports(l.labels[i], std.text.from_utf8_lossy(l.out[i].view_of())))
+            } else if late {
+                let _ = session.kill_and_close()
+                done.push(hosts.Report { label: l.labels[i].clone(), error: .Some("No answer after ${LOOKUP_TIMEOUT_NS / 1_000_000_000} seconds") })
+                finished = true
+            } else {
+                let old = std.mem.replace(mut l.live[i], .Some(move session))
+                if move old is .Some(stale) { let _ = stale.kill_and_close() }
+            }
+        } else {
+            finished = true
+        }
+        if finished {
+            let _ = l.labels.remove(i) catch { _ => "" }
+            let _ = l.until.remove(i) catch { _ => 0u64 }
+            let _ = l.out.remove(i) catch { _ => std.bytes.Bytes.new() }
+            let gone = l.live.remove(i) catch { _ => Option<ui.terminal.LocalSession>.None }
+            if move gone is .Some(stale) { let _ = stale.kill_and_close() }
+        } else {
+            i += 1
+        }
+    }
+    done
+}
+
+pub fn Lookups.close_all(move l: Lookups) needs { pty.PtySys, std.os.Libc } {
+    let Lookups { live, .. } = move l
+    for slot in move live {
+        if move slot is .Some(session) {
+            let _ = session.kill_and_close()
+        }
+    }
+}

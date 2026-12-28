@@ -24,6 +24,9 @@ pub enum SetMsg {
     RemoveMacro(u64)
     AddTool
     RemoveTool(u64)
+    TogglePart(str)
+    AddMarked
+    RemoveMarked(u64)
 }
 
 /// A shortcut waiting to be written: the action, the keys it had and the keys it gets.
@@ -56,6 +59,7 @@ pub struct SettingsView {
     pub macro_then: u64 = 0u64
     pub tool_name: str = ""
     pub tool_command: str = ""
+    pub marked: str = ""
     pub writes: Vec<Change> = []
     pub rebinds: Vec<Rebind> = []
 }
@@ -66,6 +70,8 @@ const HOST_KINDS: [str; 8] = ["ssh-config", "known-hosts", "ansible", "terraform
 const HOST_LABELS: [str; 8] = ["SSH", "Known", "Ansible", "Terraform", "Tailscale", "NetBird", "Coder", "Command"]
 const THENS: [str; 5] = ["copy", "secret", "type", "here", "open"]
 const THEN_LABELS: [str; 5] = ["Copy", "Secret", "Type", "Run here", "Open"]
+const PART_IDS: [str; 7] = ["terminal", "branch", "folder", "host", "result", "time", "hints"]
+const PART_LABELS: [str; 7] = ["Project and terminal", "Git branch", "Folder", "Host", "Last result", "Clock", "Shortcut hints"]
 const NAV_W: f32 = 180.0
 const CARD_MAX_W: f32 = 900.0
 const SEGMENT_W: f32 = 84.0
@@ -256,6 +262,7 @@ pub fn SettingsView.update(mut s: SettingsView, settings: Settings, keymap: Keym
                 "macro_command" => s.macro_command = text
                 "tool_name" => s.tool_name = text
                 "tool_command" => s.tool_command = text
+                "marked" => s.marked = text
                 _ => {}
             }
         }
@@ -336,6 +343,22 @@ pub fn SettingsView.update(mut s: SettingsView, settings: Settings, keymap: Keym
             s.tool_command = ""
             s.note = ""
         }
+        .TogglePart(id) => queue(mut s, "statusParts", list_json(parts_toggled(settings.status_parts.view_of(), id).view_of()))
+        .AddMarked => {
+            if s.marked.trim().is_empty() { return }
+            let items: Vec<std.json.Value> = []
+            for h in settings.marked_hosts { items.push(text_json(h)) }
+            items.push(text_json(s.marked.trim()))
+            queue(mut s, "markedHosts", list_json(items.view_of()))
+            s.marked = ""
+        }
+        .RemoveMarked(k) => {
+            let items: Vec<std.json.Value> = []
+            for i in 0..settings.marked_hosts.len() {
+                if i != k { items.push(text_json(settings.marked_hosts[i])) }
+            }
+            queue(mut s, "markedHosts", list_json(items.view_of()))
+        }
         .RemoveTool(k) => {
             let items: Vec<std.json.Value> = []
             for i in 0..settings.tools.len() {
@@ -344,6 +367,27 @@ pub fn SettingsView.update(mut s: SettingsView, settings: Settings, keymap: Keym
             queue(mut s, "tools", list_json(items.view_of()))
         }
     }
+}
+
+/// The status bar parts with `id` taken out, or added at the end when it is not there.
+pub fn parts_toggled(parts: [StatusPart], id: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let found = false
+    for p in parts {
+        if p.id == id {
+            found = true
+        } else if p.id == "command" {
+            let o = std.json.object()
+            o.push("name", text_json(p.name))
+            o.push("command", text_json(p.command))
+            o.push("every", std.json.Value.from_u64(p.every))
+            out.push(o.finish())
+        } else {
+            out.push(text_json(p.id))
+        }
+    }
+    if !found { out.push(text_json(id)) }
+    out
 }
 
 priv fn clear_macro(mut s: SettingsView) {
@@ -528,6 +572,19 @@ priv fn general_page(app: App, kt: ui.tokens.Theme, mut v: ui.View<Msg>) {
     toggle(mut v, "showStatusBar", "Show the status bar", s.show_status_bar, kt)
     toggle(mut v, "showProjects", "Show the projects", s.show_projects, kt)
     toggle(mut v, "newestFirst", "List the newest commands first", s.newest_first, kt)
+    toggle(mut v, "compactProjects", "Compact project list", s.compact_projects, kt)
+    toggle(mut v, "markCommands", "Mark each command in the terminal", s.mark_commands, kt)
+    toggle(mut v, "animations", "Animations", s.animations, kt)
+    heading(mut v, "parts", "STATUS BAR", l)
+    for i in 0..PART_IDS.len() {
+        let shown = false
+        for p in s.status_parts {
+            if p.id == PART_IDS[i] { shown = true }
+        }
+        v.col_ix(i, ui.Box {}) { mut v =>
+            ui.kit.switch(mut v, "part", PART_LABELS[i], shown, .Settings(.TogglePart(PART_IDS[i].clone())), kt)
+        }
+    }
 }
 
 priv fn appearance_page(app: App, kt: ui.tokens.Theme, inner: f32, mut v: ui.View<Msg>) {
@@ -649,6 +706,19 @@ priv fn hosts_page(app: App, kt: ui.tokens.Theme, inner: f32, mut v: ui.View<Msg
     }
     line(mut v, "add-row", "", l) { mut v =>
         ui.kit.button(mut v, "add", "Add source", ui.kit.ButtonStyle { size: .Sm, kind: .Primary }, kt, .Settings(.AddHost))
+    }
+    heading(mut v, "marked", "HOSTS WHOSE SHELLS MARK COMMANDS", l)
+    let marked = app.settings.marked_hosts
+    for i in 0..marked.len() {
+        v.col_ix(i, ui.Box {}) { mut v =>
+            line(mut v, "marked-host", marked[i], l) { mut v =>
+                ui.kit.button(mut v, "remove", "Remove", ui.kit.ButtonStyle { size: .Sm }, kt, .Settings(.RemoveMarked(i)))
+            }
+        }
+    }
+    line(mut v, "mark-row", "Host, group or source", l) { mut v =>
+        text_box(mut v, "marked", "ada@build.example.com", view.marked, l)
+        ui.kit.button(mut v, "mark", "Add", ui.kit.ButtonStyle { size: .Sm }, kt, .Settings(.AddMarked))
     }
 }
 

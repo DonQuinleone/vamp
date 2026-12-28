@@ -1,0 +1,92 @@
+namespace vamp
+
+/// Rows of scrollback kept for each terminal, besides what is on screen.
+pub const HISTORY_ROWS: u64 = 5_000u64
+const KEEP_EVERY_NS: u64 = 30_000_000_000u64
+
+/// What a terminal showed, as plain text for the next terminal to print above its prompt. Control
+/// characters are dropped so old output can never act as input, trailing blank rows are cut, and
+/// every row ends in CRLF so the prompt starts on a new line. Empty when nothing was shown.
+pub fn history_bytes(text: str) -> Vec<u8> {
+    let rows: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = []
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 {
+            rows.push(std.mem.take(mut cur))
+        } else if b == 0xC2u8 && i + 1u64 < text.len() && text.byte(i + 1u64) >= 0x80u8 && text.byte(i + 1u64) <= 0x9Fu8 {
+            i += 1u64
+        } else if b >= 0x20u8 && b != 0x7Fu8 {
+            cur.push(b)
+        }
+        i += 1u64
+    }
+    rows.push(std.mem.take(mut cur))
+    for r in 0..rows.len() {
+        while rows[r].len() > 0 && rows[r][rows[r].len() - 1u64] == 0x20u8 {
+            let _ = rows[r].pop() catch { _ => break }
+        }
+    }
+    while rows.len() > 0 && rows[rows.len() - 1u64].is_empty() {
+        let _ = rows.pop() catch { _ => break }
+    }
+    let out: Vec<u8> = []
+    for r in rows {
+        for b in r {
+            out.push(b)
+        }
+        out.push(13u8)
+        out.push(10u8)
+    }
+    out
+}
+
+pub fn Term.history(t: Term) -> Vec<u8> {
+    history_bytes(t.pane.term.format_plain(HISTORY_ROWS))
+}
+
+/// Keeps each terminal's output on disk, only while `opens` is "terminals".
+pub struct Keeper {
+    checked: u64 = 0u64
+    /// What was last written for each terminal, so unchanged output is not written again.
+    written: Map<u64, Vec<u8>> = Map.new()
+}
+
+/// Writes what the terminals show, at most every thirty seconds unless `at_once`, and removes the
+/// files of terminals that are gone or of every terminal when `keep` is false.
+pub fn Keeper.keep(mut k: Keeper, dir: str, keep: bool, terms: Vec<Term>, now: u64, at_once: bool) needs { std.sys.Fs } {
+    if dir.is_empty() || (!at_once && now < k.checked + KEEP_EVERY_NS) {
+        return
+    }
+    k.checked = now
+    let ids: Vec<u64> = []
+    if keep {
+        for t in terms {
+            ids.push(t.id)
+        }
+    }
+    prune_history(dir, ids.clone())
+    let still: Map<u64, Vec<u8>> = Map.new()
+    for id in ids {
+        if k.written.lookup(id) is .Some(old) {
+            still.insert(id, old.clone())
+        }
+    }
+    k.written = still
+    if !keep {
+        return
+    }
+    for t in terms {
+        let bytes = t.history()
+        let same = if k.written.lookup(t.id) is .Some(old) { old == bytes } else { false }
+        if !same {
+            if bytes.is_empty() {
+                let _ = try { std.sys.Fs.remove("${dir}/${t.id}")? } catch { _ => {} }
+            } else {
+                save_history(dir, t.id, bytes.view_of()) catch { _ => continue }
+            }
+            k.written.insert(t.id, bytes.clone())
+        }
+    }
+}
