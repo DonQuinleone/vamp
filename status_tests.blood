@@ -1,0 +1,29 @@
+namespace vamp
+
+test "the branch is found from a folder inside the repository" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/example/site/.git")?
+        std.sys.Fs.make_dir_all("/home/example/site/src/app")?
+        std.sys.write_text("/home/example/site/.git/HEAD", "ref: refs/heads/feature/login\n")?
+        assert git_branch("/home/example/site/src/app") == .Some("feature/login")
+        assert git_branch("/home/example") == .None
+    }
+}
+
+test "a detached head shows the short commit" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/srv/repo/.git")?
+        std.sys.write_text("/srv/repo/.git/HEAD", "4f2a9c1d0e8b7a6f5e4d3c2b1a0f9e8d7c6b5a49\n")?
+        assert git_branch("/srv/repo") == .Some("4f2a9c1")
+    }
+}
+
+test "a worktree's .git file points at its own HEAD" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/srv/repo/.git/worktrees/wt")?
+        std.sys.Fs.make_dir_all("/srv/wt")?
+        std.sys.write_text("/srv/wt/.git", "gitdir: /srv/repo/.git/worktrees/wt\n")?
+        std.sys.write_text("/srv/repo/.git/worktrees/wt/HEAD", "ref: refs/heads/topic\n")?
+        assert git_branch("/srv/wt") == .Some("topic")
+    }
+}

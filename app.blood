@@ -16,6 +16,9 @@ const SIDE_W: f32 = 220.0
 const SIDE_MIN: f32 = 140.0
 const SIDE_MAX: f32 = 480.0
 const SIDE_COMPACT: f32 = 52.0
+const STATUS_H: f32 = 26.0
+const CLOCK_EVERY_NS: u64 = 15_000_000_000u64
+const MESSAGE_NS: u64 = 3_000_000_000u64
 const FONT_DEFAULT: f32 = 14.0
 
 pub struct App {
@@ -51,6 +54,14 @@ pub struct App {
     pub fill: Option<PaletteKind> = .None
     pub hosts: Vec<hosts.Host> = []
     pub tools: Vec<Tool> = []
+    pub status_bar: bool = true
+    pub branch: str = ""
+    pub branch_dir: str = ""
+    pub clock: str = ""
+    pub clock_next: u64 = 0u64
+    /// A short note such as "3 lines copied", shown in the status bar until `message_until`.
+    pub message: str = ""
+    pub message_until: u64 = 0u64
 }
 
 fn term_key(id: u64) -> str { "term-${id}" }
@@ -148,6 +159,9 @@ pub fn run(opts: Options) -> u8 needs {
                 changed = true
             }
         }
+        if refresh_status(mut app) {
+            changed = true
+        }
         if app.fill is .Some(kind) {
             app.fill = .None
             fill_palette(mut app, kind)
@@ -170,7 +184,8 @@ fn side_width(app: App) -> f32 {
 }
 
 fn pane_size(app: App) -> (f32, f32) {
-    (std.f32.max(app.window.w - side_width(app), 40.0), app.window.h)
+    let bar = if app.status_bar { STATUS_H } else { 0.0 }
+    (std.f32.max(app.window.w - side_width(app), 40.0), std.f32.max(app.window.h - bar, 40.0))
 }
 
 fn new_terminal(mut app: App, move command: Option<str>, now: u64) {
@@ -302,13 +317,52 @@ fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
             sh.at("tick", at, .Tick)
         }
     }
+    if app.status_bar && app.clock_next > 0 {
+        sh.at("clock", app.clock_next, .Tick)
+    }
+    if app.message_until > 0 {
+        sh.at("message", app.message_until, .Tick)
+    }
+}
+
+/// Updates the branch and the clock. Returns whether the bar changed.
+fn refresh_status(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let changed = false
+    let now = std.sys.Clock.now()
+    if front_index(app) is .Some(i) {
+        let cwd = app.terms[i].cwd.clone()
+        if cwd != app.branch_dir {
+            app.branch = git_branch(cwd) ?? ""
+            app.branch_dir = cwd
+            changed = true
+        }
+    }
+    if now >= app.clock_next {
+        let ts = std.time.Timestamp { ns: std.time.wall_ns() }
+        let text = match try std.time.local(ts) {
+            .Ok(dt) => std.time.format_civil(dt, "%H:%M")
+            .Err(_) => ""
+        }
+        if text != app.clock {
+            app.clock = text
+            changed = true
+        }
+        app.clock_next = now + CLOCK_EVERY_NS
+    }
+    if app.message_until > 0 && now >= app.message_until {
+        app.message = ""
+        app.message_until = 0u64
+        changed = true
+    }
+    changed
 }
 
 fn draw(_id: ui.app.Main, app: App, mut v: ui.View<Msg>) {
     let l = app.look
     let root = v.style(ui.Style { bg: .Some(l.bg) })
     v.stack("window", ui.Box.fill()) { mut v =>
-    v.row("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+    v.col("frame", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+    v.row("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         if app.sidebar {
             draw_sidebar(app, mut v)
         }
@@ -327,10 +381,52 @@ fn draw(_id: ui.app.Main, app: App, mut v: ui.View<Msg>) {
             .None => v.stack("empty", ui.Box.fill()) { mut v => v.decorative() }
         }
     }
+    if app.status_bar {
+        draw_status(app, mut v)
+    }
+    }
     if app.palette is .Some(p) {
         draw_palette(app, p, mut v)
     }
     }
+}
+
+fn draw_status(app: App, mut v: ui.View<Msg>) {
+    let l = app.look
+    let bar = v.style(ui.Style { bg: .Some(l.side), pad: ui.Insets.xy(12.0, 0.0) })
+    let text = label_style(mut v, l.text, 12.0, ui.FACE_MEDIUM)
+    let quiet = label_style(mut v, l.quiet, 12.0, ui.FACE_REGULAR)
+    v.row("status", ui.Box { w: .Fill, h: .Fixed(STATUS_H), align: .Center, gap: 14.0, style: bar }) { mut v =>
+        if app.ws.project() is .Some(p) {
+            let dot = v.style(ui.Style { bg: .Some(project_colour(p.colour)), radius: 3.0 })
+            v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot })
+            let term = match front_index(app) {
+                .Some(i) => app.terms[i].label(app.home)
+                .None => ""
+            }
+            v.text("where", "${p.name}  ›  ${term}", text)
+        }
+        if !app.branch.is_empty() {
+            v.text("branch", "⎇ ${app.branch}", quiet)
+        }
+        v.spacer("space", .Fill, .Fixed(0.0))
+        if !app.message.is_empty() {
+            v.text("message", app.message, text)
+        } else {
+            v.text("keys", hints(app), quiet)
+        }
+        v.text("clock", app.clock, quiet)
+    }
+}
+
+fn hints(app: App) -> str {
+    let parts: Vec<str> = []
+    for (action, name) in [("search", "Find"), ("new-shell", "New"), ("split-right", "Split"), ("hosts", "Hosts")] {
+        if app.keymap.keys_for(action) is .Some(keys) {
+            parts.push("${keys_label(keys.view_of(), app.mac)} ${name}")
+        }
+    }
+    std.text.join(parts, "   ")
 }
 
 const PALETTE_W: f32 = 560.0
@@ -551,7 +647,7 @@ fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock
     }
     if app.focus_pending {
         if app.ws.front() is .Some(id) {
-            let at = ui.Id.root().child("window").child("root")
+            let at = ui.Id.root().child("window").child("frame").child("root")
             if !app.zoomed {
                 if front_layout(app) is .Some(li) {
                     for k in app.layouts[li].path_to(id) {
@@ -662,6 +758,7 @@ fn act(mut app: App, action: str, now: u64) {
         "bigger-split" => grow(mut app, 0.05, now)
         "smaller-split" => grow(mut app, -0.05, now)
         "zoom-split" => { app.zoomed = !app.zoomed; shown_changed(mut app, now); resize_all(mut app, now) }
+        "toggle-status-bar" => { app.status_bar = !app.status_bar; resize_all(mut app, now) }
         "toggle-projects" => { app.sidebar = !app.sidebar; resize_all(mut app, now) }
         "compact-projects" => { app.compact = !app.compact; app.sidebar = true; resize_all(mut app, now) }
         "wider-projects" => { app.side_w = std.f32.min(app.side_w + 20.0, SIDE_MAX); resize_all(mut app, now) }
@@ -856,7 +953,12 @@ fn window_work(mut app: App, mut sessions: Sessions, mut sh: ui.Window) needs {
     let batch = std.mem.take(mut app.out)
     for o in move batch {
         match move o {
-            .Copy(text) => { let _ = sh.clipboard_write(text) }
+            .Copy(text) => {
+                let lines = text.split("\n").len()
+                let _ = sh.clipboard_write(text)
+                app.message = if lines == 1 { "Copied" } else { "${lines} lines copied" }
+                app.message_until = std.sys.Clock.now() + MESSAGE_NS
+            }
             .Open(url) => ui.desktop.open_url(url) catch { _ => {} }
             .Paste(id) => {
                 let text = sh.clipboard_read() ?? ""
@@ -925,6 +1027,7 @@ fn action_label(action: str) -> str {
         "smaller" => "Smaller text"
         "normal-size" => "Normal text"
         "full-screen" => "Full screen"
+        "toggle-status-bar" => "Show or hide the status bar"
         "quit" => "Quit"
         _ => ""
     }
