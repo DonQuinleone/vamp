@@ -1,0 +1,176 @@
+namespace vamp
+
+/// Vamp's own themes, kept apart from the generated catalogue so a designer can retune them here.
+/// Row format as in `themes_data.blood`: name|bg fg cursor selection ansi0..ansi15, 6 hex digits each.
+/// Both are checked for WCAG AA (4.5:1) text contrast against the background, all 16 ANSI colours included.
+const VAMP_ROWS: str = """
+Vamp Dark|140f10ece4e1ec4a594a23288a7e80ef5b6b7fc98fe3b56778a5e8c98ad66cc6c9d8cfcc8d7f81ff8a96a6e5b2f3d08fa3c3f5e1aef09be0e2f7f1ef
+Vamp Light|fbf6f22a1d1fb3182aefc4c42a1d1fa8132a1f6b3a7a52002a58b08a3a960f6a735a4e504a3e40c0152f17703c7f53001f4aa07c2a890a60683a3032
+"""
+
+/// Below this best-case contrast (against black or white) a background is middling: neither colour
+/// reaches WCAG AAA (7:1), so no text is easy to read on it.
+const MIDDLING_BELOW: f32 = 7.0
+
+const MATCH_MIX_PERCENT: u32 = 30u32
+const ACTIVE_MATCH_MIX_PERCENT: u32 = 70u32
+const LINK_MIN_CONTRAST: f32 = 4.5
+
+/// End of the line starting at `pos` (the newline, or the end of `text`).
+priv fn line_end(text: str, pos: u64) -> u64 {
+    text.find_from("\n", pos) catch { NotFound => text.len() }
+}
+
+priv fn name_of(row: str) -> view str {
+    let cut = row.find("|") catch { NotFound => row.len() }
+    row[0..cut]
+}
+
+// Lowering ASCII bytes keeps valid UTF-8 valid, so the fallback is unreachable.
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed => "" }
+}
+
+priv fn count_rows(text: str) -> u64 {
+    loop (pos: u64 = 0, n: u64 = 0) {
+        if pos >= text.len() {
+            break n
+        }
+        let end = line_end(text, pos)
+        continue(end + 1, if end > pos { n + 1 } else { n })
+    }
+}
+
+/// How many themes the catalogue holds, Vamp's own included.
+pub fn theme_count() -> u64 {
+    count_rows(VAMP_ROWS) + count_rows(THEME_ROWS)
+}
+
+/// Every theme name, Vamp's own first, then the rest sorted case-insensitively.
+pub fn theme_names() -> Vec<str> {
+    filter_names("", .None)
+}
+
+/// Names containing `query` (ignoring ASCII case; empty matches all), optionally only dark or light ones.
+pub fn filter_names(query: str, kind: Option<ui.terminal.ThemeKind>) -> Vec<str> {
+    let q = lower(query.trim())
+    let out: Vec<str> = []
+    collect_names(VAMP_ROWS, q, kind, mut out)
+    collect_names(THEME_ROWS, q, kind, mut out)
+    out
+}
+
+priv fn collect_names(text: str, q: str, kind: Option<ui.terminal.ThemeKind>, mut out: Vec<str>) {
+    let pos: u64 = 0
+    while pos < text.len() {
+        let end = line_end(text, pos)
+        let row = text[pos..end]
+        pos = end + 1
+        if row.is_empty() {
+            continue
+        }
+        let name = name_of(row)
+        if !lower(name).contains(q) {
+            continue
+        }
+        if kind is .Some(want) {
+            let keep = match theme_from_row(row) {
+                .Some(t) => background_kind(t.bg) == want,
+                .None => false,
+            }
+            if !keep {
+                continue
+            }
+        }
+        out.push(name.to_owned())
+    }
+}
+
+/// The theme called `name` (ignoring ASCII case), ready to hand to `PaneState.set_custom_theme`.
+pub fn theme_named(name: str) -> Option<ui.terminal.Theme> {
+    let want = lower(name.trim())
+    if find_in(VAMP_ROWS, want) is .Some(t) {
+        return .Some(t)
+    }
+    find_in(THEME_ROWS, want)
+}
+
+priv fn find_in(text: str, want: str) -> Option<ui.terminal.Theme> {
+    let pos: u64 = 0
+    while pos < text.len() {
+        let end = line_end(text, pos)
+        let row = text[pos..end]
+        pos = end + 1
+        if !row.is_empty() && lower(name_of(row)) == want {
+            return theme_from_row(row)
+        }
+    }
+    .None
+}
+
+/// Dark or light, whichever of white and black text reads better on `bg` (WCAG contrast).
+pub fn background_kind(bg: vt.Rgb) -> ui.terminal.ThemeKind {
+    if contrast_with_white(bg) >= contrast_with_black(bg) { .Dark } else { .Light }
+}
+
+/// True when `bg` is of middling brightness: neither black nor white text reaches 7:1 on it, so
+/// Vamp should push its own chrome darker or lighter there.
+pub fn is_middling(bg: vt.Rgb) -> bool {
+    let best = std.num.max(contrast_with_white(bg), contrast_with_black(bg))
+    best < MIDDLING_BELOW
+}
+
+priv fn contrast_with_white(c: vt.Rgb) -> f32 {
+    ui.terminal.srgb_contrast_ratio(c, vt.Rgb { r: 255u8, g: 255u8, b: 255u8 })
+}
+
+priv fn contrast_with_black(c: vt.Rgb) -> f32 {
+    ui.terminal.srgb_contrast_ratio(c, vt.Rgb { r: 0u8, g: 0u8, b: 0u8 })
+}
+
+priv fn rgb_at(h: Vec<u8>, i: u64) -> vt.Rgb {
+    vt.Rgb { r: h[i * 3], g: h[i * 3 + 1], b: h[i * 3 + 2] }
+}
+
+priv fn mix_channel(from: u8, to: u8, percent: u32) -> u8 {
+    ((from.to_u32() * (100u32 - percent) + to.to_u32() * percent + 50u32) / 100u32).to_u8()
+}
+
+priv fn mix(from: vt.Rgb, to: vt.Rgb, percent: u32) -> vt.Rgb {
+    vt.Rgb {
+        r: mix_channel(from.r, to.r, percent),
+        g: mix_channel(from.g, to.g, percent),
+        b: mix_channel(from.b, to.b, percent),
+    }
+}
+
+priv fn theme_from_row(row: str) -> Option<ui.terminal.Theme> {
+    let cut = row.find("|") catch { NotFound => return .None }
+    let h = std.text.from_hex(row[cut + 1..row.len()]) catch { std.Malformed => return .None }
+    if h.len() != 60 {
+        return .None
+    }
+    let bg = rgb_at(h, 0)
+    let yellow = rgb_at(h, 7)
+    .Some(ui.terminal.Theme {
+        fg: rgb_at(h, 1),
+        bg,
+        cursor: rgb_at(h, 2),
+        cursor_text: bg,
+        selection_bg: rgb_at(h, 3),
+        selection_alpha: 0.55,
+        match_bg: mix(bg, yellow, MATCH_MIX_PERCENT),
+        active_match_bg: mix(bg, yellow, ACTIVE_MATCH_MIX_PERCENT),
+        link_color: ui.terminal.ensure_min_contrast(rgb_at(h, 16), bg, LINK_MIN_CONTRAST),
+        ansi: [
+            rgb_at(h, 4), rgb_at(h, 5), rgb_at(h, 6), rgb_at(h, 7),
+            rgb_at(h, 8), rgb_at(h, 9), rgb_at(h, 10), rgb_at(h, 11),
+            rgb_at(h, 12), rgb_at(h, 13), rgb_at(h, 14), rgb_at(h, 15),
+            rgb_at(h, 16), rgb_at(h, 17), rgb_at(h, 18), rgb_at(h, 19),
+        ],
+    })
+}
