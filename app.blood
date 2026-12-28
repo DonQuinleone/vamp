@@ -36,6 +36,7 @@ pub struct App {
     pub compact: bool = false
     pub side_w: f32 = SIDE_W
     pub look: Look = Look {}
+    pub theme: ui.terminal.Theme = ui.terminal.Theme.dark()
     /// Actions only `ui.Cmds` can carry out, such as quitting.
     pub later: Vec<str> = []
 }
@@ -89,6 +90,10 @@ pub fn run(opts: Options) -> u8 needs {
         keymap: Keymap.builtin("standard", mac),
         ws: Workspace.with_home(home),
     }
+    if theme_named("Vamp Dark") is .Some(t) {
+        app.theme = t.clone()
+    }
+    app.look = Look.from_theme(app.theme)
     let sessions = Sessions {}
     let first = true
     let started = std.sys.Clock.now()
@@ -152,7 +157,7 @@ fn new_terminal(mut app: App, move command: Option<str>, now: u64) {
     }
     let (w, h) = pane_size(app)
     let size = app.metrics.grid_for(w, h)
-    let t = Term.new(id, app.metrics, app.font_size, cwd, size)
+    let t = Term.new(id, app.metrics, app.font_size, cwd, size, app.theme.clone())
     t.command = command.clone()
     app.terms.push(move t)
     app.ws.add(id)

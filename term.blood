@@ -27,8 +27,10 @@ pub enum Out {
     Kill(u64)
 }
 
-pub fn Term.new(id: u64, metrics: ui.terminal.CellMetrics, font_size: f32, cwd: str, size: vt.GridSize) -> Term {
-    let pane = ui.terminal.PaneState.new(size.rows, size.cols, .Dark)
+pub fn Term.new(id: u64, metrics: ui.terminal.CellMetrics, font_size: f32, cwd: str, size: vt.GridSize, move theme: ui.terminal.Theme) -> Term {
+    let kind = background_kind(theme.bg)
+    let pane = ui.terminal.PaneState.new(size.rows, size.cols, kind)
+    pane.set_custom_theme(move theme, kind)
     pane.set_metrics(metrics, font_size)
     Term { id, pane: move pane, cwd: cwd.clone() }
 }

@@ -12,6 +12,26 @@ pub struct Look {
     pub line: ui.Color = ui.Color.from_rgb(0x2A1820u32, 1.0)
 }
 
+fn colour_of(c: vt.Rgb) -> ui.Color {
+    ui.Color.from_rgb((c.r.to_u32() << 16u32) | (c.g.to_u32() << 8u32) | c.b.to_u32(), 1.0)
+}
+
+/// The window's colours, taken from the terminal theme so the two always match.
+pub fn Look.from_theme(t: ui.terminal.Theme) -> Look {
+    let bg = colour_of(t.bg)
+    let fg = colour_of(t.fg)
+    Look {
+        bg,
+        side: ui.Color.over_srgb(bg, fg, 0.04),
+        row_hover: ui.Color.over_srgb(bg, fg, 0.08),
+        row_on: ui.Color.over_srgb(bg, colour_of(t.cursor), 0.22),
+        text: fg,
+        quiet: ui.Color.over_srgb(bg, fg, 0.58),
+        accent: colour_of(t.cursor),
+        line: ui.Color.over_srgb(bg, fg, 0.10),
+    }
+}
+
 pub fn project_colour(i: u64) -> ui.Color {
     let rgb = match i % COLOUR_COUNT {
         0 => 0xE0384Fu32
