@@ -228,3 +228,87 @@ pub fn Workspace.rows(w: Workspace) -> Vec<Row> {
     }
     rows
 }
+
+/// Moves a terminal to sit before `index` of `project`, counting the list as it stands, and brings it to the front.
+pub fn Workspace.move_terminal(mut w: Workspace, id: u64, project: u64, index: u64) {
+    if project >= w.projects.len() {
+        return
+    }
+    let .Some((p, i)) = w.locate(id) else { return }
+    let at = if p == project && i < index { index - 1u64 } else { index }
+    w.remove(id)
+    at = std.num.min(at, w.projects[project].terms.len())
+    w.projects[project].terms.insert(at, id) catch { _ => w.projects[project].terms.push(id) }
+    w.projects[project].open = at
+    w.projects[project].collapsed = false
+    w.current = project
+}
+
+/// Moves a project to sit before `before`, counting the list as it stands. The current project stays current.
+pub fn Workspace.move_project_to(mut w: Workspace, from: u64, before: u64) {
+    let n = w.projects.len()
+    if from >= n || before > n {
+        return
+    }
+    let to = if from < before { before - 1u64 } else { before }
+    if to == from {
+        return
+    }
+    let key = w.projects[w.current].key
+    let p = w.projects.remove(from) catch { _ => return }
+    w.projects.insert(to, move p) catch { _ => {} }
+    for k in 0..w.projects.len() {
+        if w.projects[k].key == key {
+            w.current = k
+        }
+    }
+}
+
+/// The row boundary of `rows()` a dragged row lands at when let go near boundary `gap`: a terminal
+/// lands inside a project, a project only between projects.
+pub fn Workspace.drop_gap(w: Workspace, dragged: Row, gap: u64) -> u64 {
+    let rows = w.rows()
+    let g = std.num.min(gap, rows.len())
+    match dragged {
+        .Terminal { .. } => std.num.max(g, 1u64)
+        .Project { .. } => {
+            while g < rows.len() && !(rows[g] is .Project { .. }) {
+                g += 1u64
+            }
+            g
+        }
+    }
+}
+
+/// Drops a dragged row at boundary `gap` of `rows()`.
+pub fn Workspace.drop(mut w: Workspace, dragged: Row, gap: u64) {
+    let rows = w.rows()
+    let g = w.drop_gap(dragged, gap)
+    if g == 0 || g > rows.len() {
+        return
+    }
+    match dragged {
+        .Terminal { project, index } => {
+            if project >= w.projects.len() {
+                return
+            }
+            let .Some(id) = w.projects[project].terms.get_cloned(index) else { return }
+            match rows[g - 1u64] {
+                .Terminal { project: p, index: i } => w.move_terminal(id, p, i + 1u64)
+                .Project { project: p } => {
+                    let at = if w.projects[p].collapsed { w.projects[p].terms.len() } else { 0u64 }
+                    w.move_terminal(id, p, at)
+                }
+            }
+        }
+        .Project { project } => {
+            let before = 0u64
+            for k in 0..g {
+                if rows[k] is .Project { .. } {
+                    before += 1u64
+                }
+            }
+            w.move_project_to(project, before)
+        }
+    }
+}
