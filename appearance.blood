@@ -1,0 +1,40 @@
+namespace vamp
+
+const ASK_TIMEOUT_NS: u64 = 500_000_000u64
+const ASK_LIMIT: u64 = 256u64
+
+/// macOS prints "Dark" in dark mode and fails when the key is unset, which is light mode.
+pub fn mac_is_dark(exited_ok: bool, out: str) -> bool {
+    exited_ok && out.trim() == "Dark"
+}
+
+/// GNOME prints 'prefer-dark', 'prefer-light' or 'default'; anything else is not an answer.
+pub fn gnome_is_dark(out: str) -> Option<bool> {
+    let t = out.trim()
+    if t.contains("prefer-dark") {
+        .Some(true)
+    } else if t.contains("prefer-light") || t.contains("default") {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Whether the system is in dark mode. Where it cannot be asked, dark.
+pub fn system_dark(mac: bool) -> bool needs { std.sys.Process } {
+    if mac {
+        let .Some(out) = ask("/usr/bin/defaults", ["read", "-g", "AppleInterfaceStyle"]) else { return true }
+        return mac_is_dark(out.status is .Code { code: 0 }, std.text.from_utf8_lossy(out.stdout))
+    }
+    let .Some(out) = ask("gsettings", ["get", "org.gnome.desktop.interface", "color-scheme"]) else { return true }
+    if !(out.status is .Code { code: 0 }) { return true }
+    gnome_is_dark(std.text.from_utf8_lossy(out.stdout)) ?? true
+}
+
+priv fn ask(program: str, args: [str]) -> Option<std.sys.BytesOutput> needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    for a in args { c.args.push(a.clone()) }
+    c.timeout_ns = ASK_TIMEOUT_NS
+    let out = std.sys.run_bytes(c, ASK_LIMIT) catch { _ => return .None }
+    if out.spawn is .Some(_) || out.timed_out { .None } else { .Some(out) }
+}
