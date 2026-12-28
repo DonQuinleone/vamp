@@ -39,6 +39,9 @@ pub struct App {
     pub theme: ui.terminal.Theme = ui.terminal.Theme.dark()
     /// Actions only `ui.Cmds` can carry out, such as quitting.
     pub later: Vec<str> = []
+    pub layouts: Vec<Layout> = []
+    /// Shows only the terminal in front, whatever it was split with.
+    pub zoomed: bool = false
 }
 
 fn term_key(id: u64) -> str { "term-${id}" }
@@ -168,7 +171,19 @@ fn new_terminal(mut app: App, move command: Option<str>, now: u64) {
 fn close_terminal(mut app: App, id: u64, now: u64) {
     let .Some(i) = find(app, id) else { return }
     let _ = app.terms.remove(i) catch { _ => return }
+    let next = if layout_of(app, id) is .Some(li) { app.layouts[li].remove(id) } else { Option<u64>.None }
     app.ws.remove(id)
+    if next is .Some(n) {
+        app.ws.select_id(n)
+    }
+    let kept: Vec<Layout> = []
+    for l in std.mem.take(mut app.layouts) {
+        if l.ids().len() > 1u64 {
+            kept.push(l.clone())
+        }
+    }
+    app.layouts = move kept
+    resize_all(mut app, now)
     remove_fd(mut app, id)
     app.out.push(.Kill(id))
     shown_changed(mut app, now)
@@ -176,15 +191,71 @@ fn close_terminal(mut app: App, id: u64, now: u64) {
 
 /// Tells every terminal whether it is the one in front, and moves the keyboard to it.
 fn shown_changed(mut app: App, now: u64) {
-    let front = app.ws.front()
+    let visible = visible_ids(app)
     let ms = now / 1_000_000u64
     for i in 0..app.terms.len() {
-        let shown = front == .Some(app.terms[i].id)
+        let shown = visible.contains(app.terms[i].id)
         if shown != app.terms[i].watch.shown {
             app.terms[i].watch = app.terms[i].watch.step(.Shown(shown), ms)
         }
     }
     app.focus_pending = true
+}
+
+fn front_layout(app: App) -> Option<u64> {
+    let .Some(id) = app.ws.front() else { return .None }
+    layout_of(app, id)
+}
+
+fn layout_of(app: App, id: u64) -> Option<u64> {
+    for i in 0..app.layouts.len() {
+        if app.layouts[i].contains(id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The terminals in the window now: the one in front, and those split with it unless zoomed.
+fn visible_ids(app: App) -> Vec<u64> {
+    let .Some(id) = app.ws.front() else { return [] }
+    if !app.zoomed {
+        if front_layout(app) is .Some(li) {
+            return app.layouts[li].ids()
+        }
+    }
+    [id]
+}
+
+fn split(mut app: App, below: bool, now: u64) {
+    let .Some(at) = app.ws.front() else { return }
+    let id = app.next_id
+    if layout_of(app, at) is .None {
+        app.layouts.push(Layout.single(at))
+    }
+    if layout_of(app, at) is .Some(li) {
+        app.layouts[li].split(at, id, below)
+    }
+    app.zoomed = false
+    new_terminal(mut app, .None, now)
+    resize_all(mut app, now)
+}
+
+fn go(mut app: App, side: Side, now: u64) {
+    let .Some(id) = app.ws.front() else { return }
+    let .Some(li) = front_layout(app) else { return }
+    let (w, h) = pane_size(app)
+    if app.layouts[li].beside(id, side, w, h) is .Some(next) {
+        app.ws.select_id(next)
+        shown_changed(mut app, now)
+    }
+}
+
+fn grow(mut app: App, by: f32, now: u64) {
+    let .Some(id) = app.ws.front() else { return }
+    let .Some(li) = front_layout(app) else { return }
+    app.layouts[li].grow(id, by)
+    resize_all(mut app, now)
 }
 
 fn front_index(app: App) -> Option<u64> {
@@ -218,16 +289,51 @@ fn draw(_id: ui.app.Main, app: App, mut v: ui.View<Msg>) {
         if app.sidebar {
             draw_sidebar(app, mut v)
         }
-        match front_index(app) {
-            .Some(i) => {
-                let t = app.terms[i]
-                let id = t.id
-                v.stack(term_key(id), ui.Box.fill()) { mut v =>
-                    ui.terminal.view_pane(t.pane, mut v)
+        match app.ws.front() {
+            .Some(id) => {
+                let li = if app.zoomed { Option<u64>.None } else { front_layout(app) }
+                match li {
+                    .Some(li) => {
+                        let (w, h) = pane_size(app)
+                        let l = app.layouts[li]
+                        draw_node(app, l, l.root, w, h, mut v)
+                    }
+                    .None => draw_term(app, id, ui.Box.fill(), mut v)
                 }
-                v.on_input { move e => .Send(.Event { id, e }) }
             }
             .None => v.stack("empty", ui.Box.fill()) { mut v => v.decorative() }
+        }
+    }
+}
+
+fn draw_term(app: App, id: u64, b: ui.Box, mut v: ui.View<Msg>) {
+    let .Some(i) = find(app, id) else { return }
+    v.stack(term_key(id), b) { mut v =>
+        ui.terminal.view_pane(app.terms[i].pane, mut v)
+    }
+    v.on_input { move e => .Send(.Event { id, e }) }
+}
+
+fn draw_node(app: App, l: Layout, n: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    match l.nodes[n] {
+        .Leaf(id) => draw_term(app, id, ui.Box.fixed(w, h), mut v)
+        .Split { below, share, a, b } => {
+            let line = v.style(ui.Style { bg: .Some(app.look.line) })
+            if below {
+                let ah = split_part(h, share)
+                v.col("split-${n}", ui.Box.fixed(w, h)) { mut v =>
+                    draw_node(app, l, a, w, ah, mut v)
+                    v.rect("line", ui.Box { w: .Fixed(w), h: .Fixed(DIVIDER), style: line })
+                    draw_node(app, l, b, w, std.f32.max(h - ah - DIVIDER, 0.0), mut v)
+                }
+            } else {
+                let aw = split_part(w, share)
+                v.row("split-${n}", ui.Box.fixed(w, h)) { mut v =>
+                    draw_node(app, l, a, aw, h, mut v)
+                    v.rect("line", ui.Box { w: .Fixed(DIVIDER), h: .Fixed(h), style: line })
+                    draw_node(app, l, b, std.f32.max(w - aw - DIVIDER, 0.0), h, mut v)
+                }
+            }
         }
     }
 }
@@ -364,13 +470,27 @@ fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock
     }
     if app.focus_pending {
         if app.ws.front() is .Some(id) {
-            cmds.focus(ui.Id.root().child("root").child(term_key(id)))
+            let at = ui.Id.root().child("root")
+            if !app.zoomed {
+                if front_layout(app) is .Some(li) {
+                    for k in app.layouts[li].path_to(id) {
+                        at = at.child(k)
+                    }
+                }
+            }
+            cmds.focus(at.child(term_key(id)))
         }
         app.focus_pending = false
     }
 }
 
 fn event(mut app: App, id: u64, e: ui.InputEvent, now: u64, mut cmds: ui.Cmds<Msg>) {
+    if e.kind is .Down { .. } {
+        if app.ws.front() != .Some(id) {
+            app.ws.select_id(id)
+            shown_changed(mut app, now)
+        }
+    }
     if e.kind is .Key { key, .. } {
         let c = chord_of(key, e.mods)
         match app.keymap.lookup(app.pending.view_of(), c) {
@@ -440,6 +560,15 @@ fn act(mut app: App, action: str, now: u64) {
             app.ws.new_project("Project ${app.ws.projects.len() + 1u64}", "")
             new_terminal(mut app, .None, now)
         }
+        "split-right" => split(mut app, false, now)
+        "split-down" => split(mut app, true, now)
+        "go-left" => go(mut app, .Left, now)
+        "go-right" => go(mut app, .Right, now)
+        "go-up" => go(mut app, .Up, now)
+        "go-down" => go(mut app, .Down, now)
+        "bigger-split" => grow(mut app, 0.05, now)
+        "smaller-split" => grow(mut app, -0.05, now)
+        "zoom-split" => { app.zoomed = !app.zoomed; shown_changed(mut app, now); resize_all(mut app, now) }
         "toggle-projects" => { app.sidebar = !app.sidebar; resize_all(mut app, now) }
         "compact-projects" => { app.compact = !app.compact; app.sidebar = true; resize_all(mut app, now) }
         "wider-projects" => { app.side_w = std.f32.min(app.side_w + 20.0, SIDE_MAX); resize_all(mut app, now) }
@@ -515,8 +644,21 @@ fn set_font(mut app: App, size: f32, now: u64) {
 
 fn resize_all(mut app: App, now: u64) {
     let (w, h) = pane_size(app)
+    let zoomed_id = if app.zoomed { app.ws.front() } else { Option<u64>.None }
     for i in 0..app.terms.len() {
-        app.terms[i].input(.Resize { width_pt: w, height_pt: h }, now, mut app.out)
+        let id = app.terms[i].id
+        let (pw, ph) = (w, h)
+        if zoomed_id != .Some(id) {
+            if layout_of(app, id) is .Some(li) {
+                for p in app.layouts[li].places(w, h) {
+                    if p.id == id {
+                        pw = p.w
+                        ph = p.h
+                    }
+                }
+            }
+        }
+        app.terms[i].input(.Resize { width_pt: pw, height_pt: ph }, now, mut app.out)
     }
 }
 

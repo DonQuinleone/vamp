@@ -1,0 +1,52 @@
+namespace vamp
+
+test "splitting puts the new terminal to the right or below" {
+    let l = Layout.single(1u64)
+    l.split(1u64, 2u64, false)
+    l.split(2u64, 3u64, true)
+    assert l.ids() == [1u64, 2u64, 3u64]
+    let p = l.places(201.0, 101.0)
+    assert p[0] == Place { id: 1u64, x: 0.0, y: 0.0, w: 100.0, h: 101.0 }
+    assert p[1] == Place { id: 2u64, x: 101.0, y: 0.0, w: 100.0, h: 50.0 }
+    assert p[2] == Place { id: 3u64, x: 101.0, y: 51.0, w: 100.0, h: 50.0 }
+}
+
+test "a removed terminal's neighbour takes its room" {
+    let l = Layout.single(1u64)
+    l.split(1u64, 2u64, false)
+    l.split(2u64, 3u64, true)
+    assert l.remove(2u64) == .Some(3u64)
+    assert l.ids() == [1u64, 3u64]
+    let p = l.places(201.0, 100.0)
+    assert p[1] == Place { id: 3u64, x: 101.0, y: 0.0, w: 100.0, h: 100.0 }
+    assert l.remove(1u64) == .Some(3u64)
+    assert l.ids() == [3u64]
+    assert l.nodes.len() == 1u64
+}
+
+test "the last terminal cannot be removed from its own layout" {
+    let l = Layout.single(1u64)
+    assert l.remove(1u64) == .None
+    assert l.ids() == [1u64]
+}
+
+test "neighbours are found on each side" {
+    let l = Layout.single(1u64)
+    l.split(1u64, 2u64, false)
+    l.split(2u64, 3u64, true)
+    assert l.beside(1u64, .Right, 201.0, 101.0) == .Some(2u64)
+    assert l.beside(3u64, .Up, 201.0, 101.0) == .Some(2u64)
+    assert l.beside(3u64, .Left, 201.0, 101.0) == .Some(1u64)
+    assert l.beside(1u64, .Left, 201.0, 101.0) == .None
+}
+
+test "growing moves the nearest divider and stops at the edges" {
+    let l = Layout.single(1u64)
+    l.split(1u64, 2u64, false)
+    l.grow(2u64, 0.1)
+    assert l.places(201.0, 10.0)[1].w == 120.0
+    for _ in 0..20u64 {
+        l.grow(1u64, 0.1)
+    }
+    assert l.places(201.0, 10.0)[0].w == 180.0
+}
