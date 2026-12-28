@@ -25,6 +25,7 @@ const SECRET_NS: u64 = 45_000_000_000u64
 const MACRO_TIMEOUT_NS: u64 = 120_000_000_000u64
 // Line editors such as ble.sh turn a Return that arrives with other input into a new line.
 const ENTER_AFTER_NS: u64 = 100_000_000u64
+const HOLD_NS: u64 = 1_000_000_000u64
 const FONT_DEFAULT: f32 = 14.0
 
 pub struct App {
@@ -85,6 +86,9 @@ pub struct App {
     pub enters: Vec<(u64, u64)> = []
     /// Text waiting on the user's yes before it is pasted: (terminal, text).
     pub held_paste: Option<(u64, str)> = .None
+    /// An action that runs once its keys have been held for a second, and when.
+    pub hold: str = ""
+    pub hold_at: u64 = 0u64
 }
 
 fn term_key(id: u64) -> str { "term-${id}" }
@@ -372,6 +376,9 @@ fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     }
     for (_, at) in app.enters {
         sh.at("enter", at, .Tick)
+    }
+    if !app.hold.is_empty() {
+        sh.at("hold", app.hold_at, .Tick)
     }
 }
 
@@ -695,6 +702,12 @@ fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock
         .PaletteClose => close_palette(mut app, now)
         .Close => cmds.quit()
     }
+    if !app.hold.is_empty() && now >= app.hold_at {
+        let action = std.mem.take(mut app.hold)
+        app.message = ""
+        app.message_until = 0u64
+        act(mut app, action, now)
+    }
     for a in std.mem.take(mut app.later) {
         match a {
             "quit" => cmds.quit()
@@ -729,11 +742,27 @@ fn event(mut app: App, id: u64, e: ui.InputEvent, now: u64, mut cmds: ui.Cmds<Ms
             shown_changed(mut app, now)
         }
     }
-    if e.kind is .Key { key, .. } {
+    if !app.hold.is_empty() && (e.kind is .KeyUp { .. } || e.kind is .Mods) {
+        app.hold = ""
+    }
+    if e.kind is .Key { key, repeat } {
         let c = chord_of(key, e.mods)
         match app.keymap.lookup(app.pending.view_of(), c) {
             .Action(action) => {
                 app.pending.clear()
+                if held(app, action) {
+                    if !repeat && app.hold.is_empty() {
+                        app.hold = action.clone()
+                        app.hold_at = now + HOLD_NS
+                        let keys = match app.keymap.keys_for(action) {
+                            .Some(k) => keys_label(k.view_of(), app.mac)
+                            .None => ""
+                        }
+                        app.message = "Hold ${keys} to ${std.text.ascii_lower_str(action_label(action))}"
+                        app.message_until = now + HOLD_NS + MESSAGE_NS
+                    }
+                    return
+                }
                 act(mut app, action, now)
                 return
             }
@@ -1637,4 +1666,14 @@ fn line_count(text: str) -> u64 {
 fn runs_at_once(t: Term, text: str) -> bool {
     let breaks = text.trim_end().contains("\n") || text.trim_end().contains("\r")
     breaks && !t.pane.term.modes().bracketed_paste
+}
+
+
+/// Whether `action` waits for its keys to be held, so a stray press doesn't quit or close.
+fn held(app: App, action: str) -> bool {
+    match action {
+        "quit" => app.settings.hold_to_quit
+        "close-terminal" => app.settings.hold_to_close
+        _ => false
+    }
 }
