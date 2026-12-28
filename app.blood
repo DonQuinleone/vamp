@@ -19,6 +19,8 @@ const SIDE_COMPACT: f32 = 52.0
 const STATUS_H: f32 = 26.0
 const CLOCK_EVERY_NS: u64 = 15_000_000_000u64
 const MESSAGE_NS: u64 = 3_000_000_000u64
+const SETTINGS_EVERY_NS: u64 = 1_000_000_000u64
+const SAVE_EVERY_NS: u64 = 1_000_000_000u64
 const FONT_DEFAULT: f32 = 14.0
 
 pub struct App {
@@ -62,6 +64,16 @@ pub struct App {
     /// A short note such as "3 lines copied", shown in the status bar until `message_until`.
     pub message: str = ""
     pub message_until: u64 = 0u64
+    pub settings: Settings = Settings {}
+    pub settings_file: str = ""
+    pub settings_stamp: i64 = 0i64
+    pub settings_checked: u64 = 0u64
+    /// The theme picked in the theme menu, for `run` to write to the settings file.
+    pub chosen_theme: str = ""
+    pub saved_json: str = ""
+    pub saved_checked: u64 = 0u64
+    pub restore_file: str = ""
+    pub restore_readable: bool = true
 }
 
 fn term_key(id: u64) -> str { "term-${id}" }
@@ -119,6 +131,9 @@ pub fn run(opts: Options) -> u8 needs {
         app.theme = t.clone()
         app.theme_name = "Vamp Dark"
     }
+    app.settings_file = settings_path()
+    app.settings_stamp = modified(app.settings_file)
+    apply_settings(mut app, load_settings(app.settings_file), std.sys.Clock.now())
     app.look = Look.from_theme(app.theme)
     let sessions = Sessions {}
     let first = true
@@ -143,8 +158,18 @@ pub fn run(opts: Options) -> u8 needs {
         }
         if first && app.measured {
             first = false
-            new_terminal(mut app, opts.command.clone(), std.sys.Clock.now())
+            if opts.command is .Some(_) {
+                new_terminal(mut app, opts.command.clone(), std.sys.Clock.now())
+            } else {
+                start(mut app, std.sys.Clock.now())
+            }
             changed = true
+        }
+        if app.measured && !first {
+            if watch_settings(mut app) {
+                changed = true
+            }
+            keep_saved(mut app, false)
         }
         if !keys_pressed && std.sys.Clock.now() - started > KEYS_AFTER_NS {
             keys_pressed = true
@@ -174,6 +199,9 @@ pub fn run(opts: Options) -> u8 needs {
         if app.measured && !first && app.ws.front() is .None {
             break
         }
+    }
+    if app.measured {
+        keep_saved(mut app, true)
     }
     Sessions.close_all(move sessions)
     0u8
@@ -739,7 +767,16 @@ fn act(mut app: App, action: str, now: u64) {
         }
         "search" => open_palette(mut app, .Search, now)
         "hosts" => open_palette(mut app, .Hosts, now)
-        "new-tool" => open_palette(mut app, .Tools, now)
+        "new-tool" => {
+            if app.settings.tool.is_empty() {
+                open_palette(mut app, .Tools, now)
+            } else {
+                new_terminal(mut app, .Some(app.settings.tool.clone()), now)
+                if front_index(app) is .Some(i) {
+                    app.terms[i].watch = Watch.new(.Tool, true)
+                }
+            }
+        }
         "shortcuts" => open_palette(mut app, .Shortcuts, now)
         "links" => open_palette(mut app, .Links, now)
         "rename" => {
@@ -788,7 +825,7 @@ fn act(mut app: App, action: str, now: u64) {
         }
         "bigger" => set_font(mut app, app.font_size + 1.0, now)
         "smaller" => set_font(mut app, std.f32.max(app.font_size - 1.0, 8.0), now)
-        "normal-size" => set_font(mut app, FONT_DEFAULT, now)
+        "normal-size" => set_font(mut app, app.settings.normal_font_size.to_f32(), now)
         "quit" | "full-screen" => app.later.push(action.clone())
         _ => {
             if number_of(action, "terminal-") is .Some(n) {
@@ -1145,11 +1182,11 @@ fn refill(mut app: App) {
 /// Reads hosts and installed tools, which needs the file system and other programs.
 fn fill_palette(mut app: App, kind: PaletteKind) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if kind == .Search || kind == .Hosts {
-        let sources: Vec<hosts.Source> = [.SshConfig, .KnownHosts]
+        let sources: Vec<hosts.Source> = if app.settings.host_sources.is_empty() { [.SshConfig, .KnownHosts] } else { app.settings.host_sources.clone() }
         app.hosts = hosts.merge(hosts.read_all(sources.view_of()).view_of())
     }
     if kind == .Search || kind == .Tools {
-        app.tools = merge([], installed(std.sys.Env.var("PATH") ?? "").view_of())
+        app.tools = merge(app.settings.tools.view_of(), installed(std.sys.Env.var("PATH") ?? "").view_of())
     }
     refill(mut app)
 }
@@ -1234,6 +1271,7 @@ fn choose_at(mut app: App, k: u64, now: u64) {
         }
     } else if value.starts_with("theme:") {
         set_theme(mut app, value[6..value.len()].clone(), now)
+        app.chosen_theme = app.theme_name.clone()
     } else if value.starts_with("link:") {
         app.out.push(.Open(value[5..value.len()].clone()))
     } else if value.starts_with("act:") {
@@ -1316,4 +1354,116 @@ fn link_items(app: App) -> Vec<Item> {
         }
     }
     items
+}
+
+
+fn opens_of(s: Settings) -> Opens {
+    match s.opens {
+        "home" => .Home
+        "terminals" => .Terminals
+        "chosen" => .Chosen(s.start_projects.clone())
+        _ => .Projects
+    }
+}
+
+/// Brings back what was open, as the settings say, or opens a shell at home.
+fn start(mut app: App, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    app.restore_file = config_path() ?? ""
+    let history = history_dir() ?? ""
+    let r = open(app.restore_file, history, opens_of(app.settings), app.next_id, app.home)
+    app.restore_readable = r.readable
+    app.ws = r.workspace.clone()
+    app.layouts = r.layouts.clone()
+    app.next_id = r.next_id
+    app.sidebar = r.sidebar.shown
+    app.compact = r.sidebar.compact
+    if r.sidebar.width is .Some(w) {
+        app.side_w = std.f32.clamp(w, SIDE_MIN, SIDE_MAX)
+    }
+    let (w, h) = pane_size(app)
+    let size = app.metrics.grid_for(w, h)
+    for sp in r.spawns {
+        let t = Term.new(sp.id, app.metrics, app.font_size, sp.cwd, size, app.theme.clone())
+        t.name = sp.name.clone()
+        t.command = sp.command.clone()
+        t.watch = Watch.new(sp.kind, false)
+        if !sp.history.is_empty() {
+            t.feed(sp.history.view_of(), now, mut app.out)
+        }
+        app.terms.push(move t)
+        app.out.push(.Spawn { id: sp.id, cwd: sp.cwd.clone(), size, command: sp.command.clone() })
+    }
+    if app.ws.front() is .None {
+        new_terminal(mut app, .None, now)
+    }
+    shown_changed(mut app, now)
+    resize_all(mut app, now)
+    app.saved_json = to_json(current_saved(app))
+}
+
+fn current_saved(app: App) -> Saved {
+    let sidebar = SavedSidebar { shown: app.sidebar, compact: app.compact, width: .Some(app.side_w) }
+    let window = SavedWindow { w: app.window.w, h: app.window.h }
+    snapshot(app.ws, app.terms, app.layouts, sidebar, .Some(window))
+}
+
+/// Writes what is open when it has changed, at most once a second. A file that could not be read is left alone.
+fn keep_saved(mut app: App, at_once: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if (!at_once && now < app.saved_checked + SAVE_EVERY_NS) || app.restore_file.is_empty() || !app.restore_readable {
+        return
+    }
+    app.saved_checked = now
+    let saved = current_saved(app)
+    let json = to_json(saved)
+    if json == app.saved_json {
+        return
+    }
+    save(app.restore_file, saved) catch { _ => return }
+    app.saved_json = json
+}
+
+fn apply_settings(mut app: App, s: Settings, now: u64) {
+    let size: f32 = s.font_size.to_f32()
+    if size != app.font_size {
+        app.font_size = size
+        app.remeasure = true
+    }
+    let k = Keymap.builtin(s.keymap, app.mac)
+    s.apply_keys(mut k, app.mac)
+    app.keymap = move k
+    app.status_bar = s.show_status_bar
+    app.sidebar = s.show_projects
+    app.compact = s.compact_projects
+    app.side_w = std.f32.clamp(s.project_width.to_f32() * app.font_size, SIDE_MIN, SIDE_MAX)
+    let name = s.theme_name(true)
+    if name != app.theme_name {
+        set_theme(mut app, name, now)
+    }
+    if !s.problems.is_empty() {
+        app.message = "Settings: ${s.problems[0]}"
+        app.message_until = now + MESSAGE_NS * 3u64
+    }
+    app.settings = s.clone()
+    resize_all(mut app, now)
+}
+
+/// Reloads the settings when their file changes, and writes back a theme picked from the menu.
+fn watch_settings(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if !app.chosen_theme.is_empty() {
+        write_theme(app.settings_file, app.chosen_theme, true) catch { _ => {} }
+        app.chosen_theme = ""
+        app.settings_stamp = modified(app.settings_file)
+    }
+    if now < app.settings_checked + SETTINGS_EVERY_NS {
+        return false
+    }
+    app.settings_checked = now
+    if !changed_since(app.settings_file, app.settings_stamp) {
+        return false
+    }
+    app.settings_stamp = modified(app.settings_file)
+    apply_settings(mut app, load_settings(app.settings_file), now)
+    true
 }
