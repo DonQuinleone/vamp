@@ -1,0 +1,297 @@
+namespace vamp
+
+/// A tool Vamp can start in a terminal. `icon` names the glyph to draw, `monogram` is the fallback initials.
+@derive(Eq)
+pub struct Tool {
+    pub id: str
+    pub name: str
+    pub command: str
+    pub icon: str
+    pub monogram: str
+}
+
+/// One entry of the `tools` settings key. An empty `icon` means "tool".
+pub struct UserTool {
+    pub name: str = ""
+    pub command: str
+    pub icon: str = ""
+}
+
+pub struct Command {
+    pub program: str
+    pub args: Vec<str>
+}
+
+@derive(Copy, Eq)
+pub enum CommandError {
+    Empty
+    UnclosedQuote
+}
+
+fn tool(id: str, name: str, command: str, monogram: str) -> Tool {
+    Tool { id: id.clone(), name: name.clone(), command: command.clone(), icon: id.clone(), monogram: monogram.clone() }
+}
+
+/// The tools Vamp knows, in the order they are listed. The start command may carry arguments.
+pub fn catalogue() -> Vec<Tool> {
+    [
+        tool("claude", "Claude Code", "claude", "CC")
+        tool("codex", "Codex", "codex", "Cx")
+        tool("opencode", "OpenCode", "opencode", "OC")
+        tool("gemini", "Gemini CLI", "gemini", "Gm")
+        tool("copilot", "GitHub Copilot", "copilot", "Cp")
+        tool("cursor", "Cursor", "cursor-agent", "Cu")
+        tool("amp", "Amp", "amp", "Am")
+        tool("grok", "Grok", "grok", "Gk")
+        tool("junie", "Junie", "junie", "Ju")
+        tool("kiro", "Kiro", "kiro-cli", "Ki")
+        tool("mistral", "Mistral Vibe", "vibe", "MV")
+        tool("qwen", "Qwen Code", "qwen", "Qw")
+        tool("kimi", "Kimi", "kimi", "Km")
+        tool("kilocode", "Kilo Code", "kilocode", "KC")
+        tool("cline", "Cline", "cline", "Cl")
+        tool("goose", "Goose", "goose session", "Go")
+        tool("openhands", "OpenHands", "openhands", "OH")
+        tool("pi", "Pi", "pi", "Pi")
+        tool("codebuddy", "CodeBuddy", "codebuddy", "CB")
+        tool("aider", "Aider", "aider", "Ai")
+        tool("crush", "Crush", "crush", "Cr")
+        tool("droid", "Droid", "droid", "Dr")
+        tool("auggie", "Auggie", "auggie", "Au")
+    ]
+}
+
+/// The program a command starts: its first word, without any directory.
+fn program_of(command: str) -> str {
+    let words = command.trim().split(" ")
+    let first = if words.len() > 0 { words[0].clone() } else { "" }
+    let slash = first.split("/")
+    if slash.len() > 0 { slash[slash.len() - 1].clone() } else { "" }
+}
+
+/// Finds the catalogue tools whose program is in a `PATH`-style list of directories (colon separated).
+/// Empty entries are skipped. The check goes through `std.sys.Fs`, so tests can provide `std.sys.MemFs`.
+pub fn installed(path: str) -> Vec<Tool> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    for d in path.split(":") {
+        if !d.is_empty() { dirs.push(d.clone()) }
+    }
+    let found: Vec<Tool> = []
+    for t in catalogue() {
+        let program = program_of(t.command)
+        let hit = false
+        for d in dirs {
+            if !hit && (std.sys.Fs.exists(std.path.join(d, program)) ?? false) { hit = true }
+        }
+        if hit { found.push(t.clone()) }
+    }
+    found
+}
+
+fn initials(name: str) -> str {
+    let out = ""
+    for w in name.split(" ") {
+        if !w.is_empty() && out.len() < 2 {
+            let end: u64 = 1
+            while !w.is_char_boundary(end) { end += 1 }
+            let first = w[0..end].clone()
+            out.push(std.text.ascii_upper_str(first))
+        }
+    }
+    if out.is_empty() { "?" } else { out }
+}
+
+/// Another way to start a known tool keeps that tool's icon.
+fn known_icon(command: str) -> str {
+    let program = program_of(command)
+    for k in catalogue() {
+        if program_of(k.command) == program { return k.icon.clone() }
+    }
+    "tool"
+}
+
+/// The tools to offer: the user's own first, in settings order, then the detected ones. A user tool with an
+/// empty command is dropped; an empty name falls back to the command. A known built-in re-added with its own
+/// options appears next to the detected one.
+pub fn merge(user: [UserTool], detected: [Tool]) -> Vec<Tool> {
+    let all: Vec<Tool> = []
+    let n: u64 = 0
+    for u in user {
+        let command = u.command.trim()
+        if command.is_empty() { continue }
+        let name = if u.name.trim().is_empty() { command.clone() } else { u.name.trim() }
+        let icon = if u.icon.is_empty() || u.icon == "tool" { known_icon(command) } else { u.icon.clone() }
+        n += 1
+        all.push(Tool { id: "user-${n}", name: name.clone(), command: command.clone(), icon, monogram: initials(name) })
+    }
+    for t in detected { all.push(t.clone()) }
+    all
+}
+
+/// Splits a command line into program and arguments without a shell. Whitespace separates words; single quotes
+/// keep everything literally; double quotes allow `\"` and `\\`; outside quotes a backslash escapes the next
+/// character. No expansion of any kind.
+pub fn split_command(line: str) -> Command fails { CommandError } {
+    let words: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_word = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if quote == '\'' {
+            if c == '\'' { quote = 0 } else { cur.push_byte(c) }
+        } else if quote == '"' {
+            if c == '"' {
+                quote = 0
+            } else if c == '\\' && i + 1 < line.len() && (line.byte(i + 1) == '"' || line.byte(i + 1) == '\\') {
+                i += 1
+                cur.push_byte(line.byte(i))
+            } else {
+                cur.push_byte(c)
+            }
+        } else if c == '\'' || c == '"' {
+            quote = c
+            has_word = true
+        } else if c == '\\' && i + 1 < line.len() {
+            i += 1
+            cur.push_byte(line.byte(i))
+            has_word = true
+        } else if c == ' ' || c == '\t' || c == '\n' {
+            if has_word {
+                words.push(cur.to_str() ?? "")
+                cur.clear()
+                has_word = false
+            }
+        } else {
+            cur.push_byte(c)
+            has_word = true
+        }
+        i += 1
+    }
+    if quote != 0 { fail CommandError.UnclosedQuote }
+    if has_word { words.push(cur.to_str() ?? "") }
+    if words.is_empty() { fail CommandError.Empty }
+    let program = words[0].clone()
+    let args: Vec<str> = []
+    for k in 1..words.len() { args.push(words[k].clone()) }
+    Command { program, args }
+}
+
+/// What the project list and the terminal's label show. `Idle` shows nothing.
+@derive(Copy, Eq, Show)
+pub enum Activity {
+    Idle
+    Done
+    Bell
+    Waiting
+    Ended
+}
+
+/// The word shown beside a terminal; empty for `Idle`.
+pub fn Activity.label(a: Activity) -> str {
+    match a {
+        .Idle => ""
+        .Done => "Done"
+        .Bell => "Bell"
+        .Waiting => "Waiting"
+        .Ended => "Ended"
+    }
+}
+
+/// What a collapsed project shows for its terminals: Waiting, then Bell, then Done, else nothing.
+pub fn summary(states: [Activity]) -> Activity {
+    let best: Activity = .Idle
+    for s in states {
+        if s == .Waiting { return .Waiting }
+        if s == .Bell { best = .Bell } else if s == .Done && best == .Idle { best = .Done }
+    }
+    best
+}
+
+/// Something that happened to a terminal. A tool's own terminal and a plain shell share these.
+@derive(Copy, Eq)
+pub enum Event {
+    /// The terminal rang its bell.
+    Bell
+    /// An OSC 9, 777 or 99 desktop notification.
+    Notification
+    /// A command started (`true`) or finished (`false`); a shell reports these from its prompt marks.
+    Busy(bool)
+    /// The process exited.
+    Exited
+    /// The user typed or pasted into the terminal.
+    Input
+    /// The terminal came to the front (`true`) or left it (`false`).
+    Shown(bool)
+    /// The user pressed Return in an ended terminal and its process started again.
+    Restarted
+}
+
+/// A command must run for longer than this many milliseconds to be worth a `Done`.
+const LONG_COMMAND_MS: u64 = 5_000
+
+/// What a terminal runs: a plain shell, or an AI tool.
+@derive(Copy, Eq)
+pub enum Kind {
+    Shell
+    Tool
+}
+
+/// The activity of one terminal. Times are milliseconds from any steady clock.
+@derive(Copy, Eq)
+pub struct Watch {
+    pub kind: Kind
+    pub shown: bool
+    pub activity: Activity = .Idle
+    pub busy: bool = false
+    pub busy_since: u64 = 0
+}
+
+pub fn Watch.new(kind: Kind, shown: bool) -> Watch {
+    Watch { kind, shown }
+}
+
+fn rank(a: Activity) -> u64 {
+    match a {
+        .Waiting => 3
+        .Bell => 2
+        .Done => 1
+        _ => 0
+    }
+}
+
+/// A new word replaces the old one unless it would hide a more urgent one.
+fn raise(w: Watch, a: Activity) -> Watch {
+    if rank(a) >= rank(w.activity) { Watch { activity: a, ..w } } else { w }
+}
+
+/// Feeds one event at time `now`. A tool terminal is Waiting on a bell or notification and never reports
+/// Done; a shell reports Bell (only while out of sight) and Done after a command over five seconds finishes
+/// out of sight. Waiting stays until the user types; Done and Bell clear when the terminal is shown.
+pub fn Watch.step(w: Watch, e: Event, now: u64) -> Watch {
+    if w.activity == .Ended {
+        return match e {
+            .Restarted => Watch.new(w.kind, w.shown)
+            .Shown(s) => Watch { shown: s, ..w }
+            _ => w
+        }
+    }
+    match e {
+        .Bell => if w.kind == .Tool { raise(w, .Waiting) } else if !w.shown { raise(w, .Bell) } else { w }
+        .Notification => raise(w, .Waiting)
+        .Busy(true) => if w.busy { w } else { Watch { busy: true, busy_since: now, ..w } }
+        .Busy(false) => {
+            if !w.busy { return w }
+            let ended = Watch { busy: false, ..w }
+            if now - w.busy_since > LONG_COMMAND_MS && !w.shown && w.kind == .Shell { raise(ended, .Done) } else { ended }
+        }
+        .Exited => Watch { activity: .Ended, busy: false, ..w }
+        .Input => if w.activity == .Waiting { Watch { activity: .Idle, ..w } } else { w }
+        .Shown(s) => {
+            let seen = Watch { shown: s, ..w }
+            if s && w.activity != .Waiting { Watch { activity: .Idle, ..seen } } else { seen }
+        }
+        .Restarted => w
+    }
+}

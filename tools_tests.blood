@@ -1,0 +1,171 @@
+namespace vamp
+
+fn tool_ids(tools: [Tool]) -> str {
+    let out = ""
+    for t in tools {
+        if !out.is_empty() { out.push(",") }
+        out.push(t.id)
+    }
+    out
+}
+
+fn tool_touch(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, "")?
+}
+
+test "installed finds tools by program in any PATH directory, in catalogue order" {
+    provide { std.sys.MemFs } {
+        tool_touch("/usr/local/bin/codex")?
+        tool_touch("/opt/bin/claude")?
+        tool_touch("/opt/bin/cursor-agent")?
+        tool_touch("/usr/bin/aider")?
+        assert tool_ids(installed("/usr/local/bin:/opt/bin:/usr/bin")) == "claude,codex,cursor,aider"
+    }
+}
+
+test "installed ignores directories not on PATH, empty entries and tools whose program differs" {
+    provide { std.sys.MemFs } {
+        tool_touch("/elsewhere/claude")?
+        tool_touch("/bin/cursor")?
+        tool_touch("/bin/kiro")?
+        assert tool_ids(installed("::/bin:")) == ""
+        assert tool_ids(installed("")) == ""
+    }
+}
+
+test "installed looks for goose by its program, not its subcommand" {
+    provide { std.sys.MemFs } {
+        tool_touch("/bin/goose")?
+        assert tool_ids(installed("/bin")) == "goose"
+    }
+}
+
+test "merge puts user tools first and keeps the detected ones" {
+    let user = [
+        UserTool { name: "My agent", command: "my-agent --chat", icon: "tool" }
+        UserTool { name: "Resume", command: "claude --resume" }
+    ]
+    let detected = [catalogue()[0].clone(), catalogue()[1].clone()]
+    let merged = merge(user, detected)
+    assert merged.len() == 4
+    assert merged[0].name == "My agent" && merged[0].command == "my-agent --chat" && merged[0].icon == "tool"
+    assert merged[0].monogram == "MA"
+    assert merged[1].command == "claude --resume" && merged[1].icon == "claude"
+    assert merged[2].id == "claude" && merged[3].id == "codex"
+    assert merged[0].id != merged[1].id
+}
+
+test "merge drops empty commands, defaults the name to the command and keeps an explicit icon" {
+    let user = [
+        UserTool { name: "Nothing", command: "  " }
+        UserTool { command: "my-agent", icon: "robot" }
+    ]
+    let merged = merge(user, [])
+    assert merged.len() == 1
+    assert merged[0].name == "my-agent" && merged[0].icon == "robot"
+}
+
+test "merge recognises a known tool started by path" {
+    let merged = merge([UserTool { name: "Mine", command: "/opt/bin/codex exec" }], [])
+    assert merged[0].icon == "codex"
+}
+
+test "split_command splits on whitespace" {
+    let c = split_command("  goose   session\t--debug ")?
+    assert c.program == "goose" && c.args.len() == 2 && c.args[0] == "session" && c.args[1] == "--debug"
+}
+
+test "split_command honours quotes and escapes" {
+    let c = split_command(r#"agent "two words" 'it''s $HOME' a\ b "say \"hi\"" "" tail"#)?
+    assert c.program == "agent"
+    assert c.args.len() == 6
+    assert c.args[0] == "two words"
+    assert c.args[1] == "its $$HOME"
+    assert c.args[2] == "a b"
+    assert c.args[3] == "say \"hi\""
+    assert c.args[4] == ""
+    assert c.args[5] == "tail"
+}
+
+test "split_command keeps a quote inside a word and non-ASCII text" {
+    let c = split_command("run --name=\"héllo wörld\"")?
+    assert c.args.len() == 1 && c.args[0] == "--name=héllo wörld"
+}
+
+test "split_command refuses an unclosed quote and an empty line" {
+    assert (try split_command("a 'b")).is_err()
+    assert (try split_command("   ")).is_err()
+    assert (try split_command("\"\"")).is_ok()
+}
+
+fn watch_after(w: Watch, events: [(Event, u64)]) -> Watch {
+    let cur = w
+    for e in events { cur = Watch.step(cur, e.0, e.1) }
+    cur
+}
+
+test "a bell or notification makes a tool Waiting, even in front" {
+    assert watch_after(Watch.new(.Tool, true), [(.Bell, 1)]).activity == .Waiting
+    assert watch_after(Watch.new(.Tool, false), [(.Notification, 1)]).activity == .Waiting
+}
+
+test "a bell rings a shell only while out of sight; a notification always waits" {
+    assert watch_after(Watch.new(.Shell, true), [(.Bell, 1)]).activity == .Idle
+    assert watch_after(Watch.new(.Shell, false), [(.Bell, 1)]).activity == .Bell
+    assert watch_after(Watch.new(.Shell, true), [(.Notification, 1)]).activity == .Waiting
+}
+
+test "Waiting survives being shown and clears on input" {
+    let w = watch_after(Watch.new(.Tool, false), [(.Notification, 1), (.Shown(true), 2)])
+    assert w.activity == .Waiting
+    assert Watch.step(w, .Input, 3).activity == .Idle
+}
+
+test "Done and Bell clear when the terminal is shown" {
+    let w = watch_after(Watch.new(.Shell, false), [(.Bell, 1), (.Shown(true), 2)])
+    assert w.activity == .Idle && w.shown
+}
+
+test "a command over five seconds out of sight ends Done; exactly five does not" {
+    assert watch_after(Watch.new(.Shell, false), [(.Busy(true), 1000), (.Busy(false), 6001)]).activity == .Done
+    assert watch_after(Watch.new(.Shell, false), [(.Busy(true), 1000), (.Busy(false), 6000)]).activity == .Idle
+}
+
+test "a long command does not report Done in front or in a tool terminal" {
+    assert watch_after(Watch.new(.Shell, true), [(.Busy(true), 0), (.Busy(false), 60000)]).activity == .Idle
+    assert watch_after(Watch.new(.Tool, false), [(.Busy(true), 0), (.Busy(false), 60000)]).activity == .Idle
+}
+
+test "a repeated Busy(true) does not restart the clock" {
+    let w = watch_after(Watch.new(.Shell, false), [(.Busy(true), 0), (.Busy(true), 5000), (.Busy(false), 5500)])
+    assert w.activity == .Done
+}
+
+test "Done does not hide Waiting, and Bell outranks Done" {
+    let w = watch_after(Watch.new(.Shell, false), [(.Notification, 0), (.Busy(true), 0), (.Busy(false), 9000)])
+    assert w.activity == .Waiting
+    let b = watch_after(Watch.new(.Shell, false), [(.Busy(true), 0), (.Busy(false), 9000), (.Bell, 9001)])
+    assert b.activity == .Bell
+}
+
+test "exit ends the terminal and only a restart revives it" {
+    let w = watch_after(Watch.new(.Tool, false), [(.Notification, 1), (.Exited, 2)])
+    assert w.activity == .Ended
+    let still = watch_after(w, [(.Bell, 3), (.Input, 4), (.Shown(true), 5), (.Busy(true), 6)])
+    assert still.activity == .Ended && still.shown
+    let back = Watch.step(still, .Restarted, 7)
+    assert back.activity == .Idle && back.kind == .Tool && back.shown && !back.busy
+}
+
+test "exit during a command forgets the command" {
+    let w = watch_after(Watch.new(.Shell, false), [(.Busy(true), 0), (.Exited, 9000), (.Restarted, 9001), (.Busy(false), 20000)])
+    assert w.activity == .Idle
+}
+
+test "summary picks the most urgent word" {
+    assert summary([.Idle, .Done, .Bell]) == .Bell
+    assert summary([.Done, .Waiting, .Bell]) == .Waiting
+    assert summary([.Done, .Ended]) == .Done
+    assert summary([.Ended, .Idle]) == .Idle
+}
