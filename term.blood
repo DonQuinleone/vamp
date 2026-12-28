@@ -101,17 +101,30 @@ pub struct Sessions {
     ids: Vec<u64> = []
     live: Vec<Option<ui.terminal.LocalSession>> = []
     rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_CAP)
+    /// The session host's socket; empty when there is nowhere to put one.
+    pub hold: str = ""
+    /// Whether new terminals live in the session host, so they outlast Vamp.
+    pub keep: bool = false
+    links: Vec<Link> = []
 }
 
+/// A terminal shown through a connection to the session host.
+struct Link {
+    id: u64
+    fd: i32
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+const KEEPER_START_TRIES: u64 = 100u64
+
 pub fn Sessions.spawn(mut s: Sessions, id: u64, cwd: str, size: vt.GridSize, command: Option<str>) -> bool needs {
-    pty.PtySys, std.os.Libc, std.sys.Env,
+    pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock,
 } {
-    let program = std.sys.Env.var("SHELL") ?? "/bin/sh"
+    if s.keep && !s.hold.is_empty() {
+        return s.open_held(id, cwd, size, command)
+    }
+    let (program, args) = login_shell(command)
     let res: Result<ui.terminal.LocalSession, std.sys.IoError> = try {
-        let args: Vec<str> = match command {
-            .Some(c) => ["-lc", c.clone()]
-            .None => ["-l"]
-        }
         Result.Ok(ui.terminal.LocalSession.spawn(program, args.view_of(), cwd, size)?)
     } catch {
         e => Result.Err(e)
@@ -126,6 +139,89 @@ pub fn Sessions.spawn(mut s: Sessions, id: u64, cwd: str, size: vt.GridSize, com
     }
 }
 
+/// Shows terminal `id` through the session host, starting the host first if it is not running.
+fn Sessions.open_held(mut s: Sessions, id: u64, cwd: str, size: vt.GridSize, command: Option<str>) -> bool needs {
+    std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock,
+} {
+    let fd = sock_connect(s.hold) ?? -1i32
+    if fd < 0i32 {
+        start_keeper()
+        for _ in 0..KEEPER_START_TRIES {
+            std.sys.Clock.sleep(std.time.millis(20i64))
+            fd = sock_connect(s.hold) ?? -1i32
+            if fd >= 0i32 {
+                break
+            }
+        }
+    }
+    if fd < 0i32 {
+        return false
+    }
+    let open = HoldOpen { id, rows: size.rows, cols: size.cols, cwd: cwd.clone(), command: command.clone() }
+    if !sock_send(fd, Hold.Open(open).encode().view_of()) {
+        sock_close(fd)
+        return false
+    }
+    s.links.push(Link { id, fd })
+    true
+}
+
+/// Starts `vamp --hold` in its own session, so it outlives this process.
+fn start_keeper() needs { std.sys.Process, std.sys.Env } {
+    let name = std.os.argv0_bytes() ?? std.bytes.Bytes.new()
+    let program = name.to_str() ?? "vamp"
+    let c = std.sys.command(program)
+    c.args = ["--hold"]
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = try { std.sys.spawn_io(c, options)? } catch { _ => return }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child: left, .. } = move e
+            left.abort()
+        }
+    }
+}
+
+/// The terminals the session host keeps, if it is running.
+pub fn Sessions.held(s: Sessions) -> Vec<u64> needs { std.os.Libc } {
+    let .Some(fd) = sock_connect(s.hold) else { return [] }
+    let ids: Vec<u64> = []
+    if sock_send(fd, Hold.List.encode().view_of()) {
+        let rx = std.bytes.Bytes.new()
+        if sock_answer(fd, mut rx) is .Some(.Ids(got)) {
+            ids = got
+        }
+    }
+    sock_close(fd)
+    ids
+}
+
+/// Ends every terminal the session host keeps but `ids`.
+pub fn Sessions.keep_only(s: Sessions, ids: Vec<u64>) needs { std.os.Libc } {
+    let .Some(fd) = sock_connect(s.hold) else { return }
+    let _ = sock_send(fd, Hold.Keep(ids.clone()).encode().view_of())
+    sock_close(fd)
+}
+
+fn Sessions.link(s: Sessions, id: u64) -> Option<u64> {
+    for i in 0..s.links.len() {
+        if s.links[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Closes the connection for terminal `i`, ending the terminal first when `kill`.
+fn Sessions.unlink(mut s: Sessions, i: u64, kill: bool) needs { std.os.Libc } {
+    let gone = s.links.remove(i) catch { _ => return }
+    if kill {
+        let _ = sock_send(gone.fd, Hold.Kill.encode().view_of())
+    }
+    sock_close(gone.fd)
+}
+
 fn Sessions.index(s: Sessions, id: u64) -> Option<u64> {
     for i in 0..s.ids.len() {
         if s.ids[i] == id {
@@ -136,6 +232,9 @@ fn Sessions.index(s: Sessions, id: u64) -> Option<u64> {
 }
 
 pub fn Sessions.fd(s: Sessions, id: u64) -> Option<i32> {
+    if s.link(id) is .Some(l) {
+        return .Some(s.links[l].fd)
+    }
     if s.index(id) is .Some(i) {
         if s.live[i] is .Some(session) {
             return session.wait_handle().as_raw_fd()
@@ -148,6 +247,9 @@ pub fn Sessions.fd(s: Sessions, id: u64) -> Option<i32> {
 pub fn Sessions.read(mut s: Sessions, id: u64, mut t: Term, now: u64, mut out: Vec<Out>) -> bool needs {
     pty.PtySys, std.os.Libc,
 } {
+    if s.link(id) is .Some(l) {
+        return s.read_held(l, mut t, now, mut out)
+    }
     let .Some(i) = s.index(id) else { return false }
     let alive = true
     let slot = std.mem.take(mut s.live[i])
@@ -175,7 +277,32 @@ pub fn Sessions.read(mut s: Sessions, id: u64, mut t: Term, now: u64, mut out: V
     alive
 }
 
+fn Sessions.read_held(mut s: Sessions, l: u64, mut t: Term, now: u64, mut out: Vec<Out>) -> bool needs { std.os.Libc } {
+    let fd = s.links[l].fd
+    let alive = sock_take(fd, mut s.links[l].rx)
+    loop {
+        let msg: Option<Hold> = try { take_hold(mut s.links[l].rx)? } catch { _ => .Some(Hold.Exited) }
+        match msg {
+            .Some(.Output(bytes)) => t.feed(bytes.view_of(), now, mut out)
+            .Some(.Exited) => {
+                alive = false
+                break
+            }
+            .Some(_) => {}
+            .None => break
+        }
+    }
+    if !alive {
+        s.unlink(l, false)
+    }
+    alive
+}
+
 pub fn Sessions.send(mut s: Sessions, id: u64, bytes: [u8]) needs { pty.PtySys, std.os.Libc } {
+    if s.link(id) is .Some(l) {
+        let _ = sock_send(s.links[l].fd, Hold.Input(bytes.to_vec()).encode().view_of())
+        return
+    }
     let .Some(i) = s.index(id) else { return }
     let slot = std.mem.take(mut s.live[i])
     if move slot is .Some(session) {
@@ -191,7 +318,13 @@ fn Sessions.put(mut s: Sessions, i: u64, move session: ui.terminal.LocalSession)
     }
 }
 
-pub fn Sessions.resize(s: Sessions, id: u64, size: vt.GridSize, pixels: Option<vt.PixelSize>) needs { pty.PtySys } {
+pub fn Sessions.resize(s: Sessions, id: u64, size: vt.GridSize, pixels: Option<vt.PixelSize>) needs { pty.PtySys, std.os.Libc } {
+    if s.link(id) is .Some(l) {
+        let px = pixels ?? vt.PixelSize { width: 0u32, height: 0u32 }
+        let hs = HoldSize { rows: size.rows, cols: size.cols, width: px.width.to_u64(), height: px.height.to_u64() }
+        let _ = sock_send(s.links[l].fd, Hold.Resize(hs).encode().view_of())
+        return
+    }
     let .Some(i) = s.index(id) else { return }
     if s.live[i] is .Some(session) {
         session.resize(size, pixels) catch { _ => {} }
@@ -200,6 +333,10 @@ pub fn Sessions.resize(s: Sessions, id: u64, size: vt.GridSize, pixels: Option<v
 
 /// Ends one terminal's process.
 pub fn Sessions.kill(mut s: Sessions, id: u64) needs { pty.PtySys, std.os.Libc } {
+    if s.link(id) is .Some(l) {
+        s.unlink(l, true)
+        return
+    }
     let .Some(i) = s.index(id) else { return }
     let slot = std.mem.take(mut s.live[i])
     if move slot is .Some(session) {
@@ -207,8 +344,15 @@ pub fn Sessions.kill(mut s: Sessions, id: u64) needs { pty.PtySys, std.os.Libc }
     }
 }
 
-pub fn Sessions.close_all(move s: Sessions) needs { pty.PtySys, std.os.Libc } {
-    let Sessions { live, .. } = move s
+/// Ends every terminal's process, except that terminals in the session host keep running when `keep`.
+pub fn Sessions.close_all(move s: Sessions, keep: bool) needs { pty.PtySys, std.os.Libc } {
+    let Sessions { live, links, .. } = move s
+    for l in links {
+        if !keep {
+            let _ = sock_send(l.fd, Hold.Kill.encode().view_of())
+        }
+        sock_close(l.fd)
+    }
     for slot in move live {
         if move slot is .Some(session) {
             let _ = session.kill_and_close()

@@ -18,7 +18,8 @@ pub fn main() -> u8 {
     } {
         provide { ui.desktop.Host.Live } {
             std.sys.Process.ignore_sigpipe()
-            run(parse_options(std.os.args().view_of()))
+            let opts = parse_options(std.os.args().view_of())
+            if opts.hold { keep_terminals() } else { run(opts) }
         }
     }
 }

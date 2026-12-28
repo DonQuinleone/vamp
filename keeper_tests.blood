@@ -1,0 +1,20 @@
+namespace vamp
+
+test "a replay brings back the main screen, the full-screen program over it and its modes" {
+    let t = vt.Terminal.new(6u64, 30u64)
+    t.feed_str("ada@example:~$ ls\r\nnotes.txt  site\r\nada@example:~$ hx .")
+    t.feed_str("\x1b]2;hx notes\x07\x1b[?1049h\x1b[?2004h\x1b[?1h\x1b[2;3Hediting notes.txt")
+    let shown = std.bytes.Bytes.new()
+    shown.push_bytes(replay(mut t).view_of())
+    assert t.modes.screen is .Alternate
+    let u = vt.Terminal.new(6u64, 30u64)
+    u.feed(shown.view_of())
+    assert u.modes.screen is .Alternate
+    assert u.modes.bracketed_paste && u.modes.app_cursor
+    assert u.title() == "hx notes"
+    assert u.format_plain(0u64) == t.format_plain(0u64)
+    t.feed_str("\x1b[?1049l")
+    u.feed_str("\x1b[?1049l")
+    assert u.format_plain(100u64) == t.format_plain(100u64)
+    assert u.format_plain(100u64).contains("notes.txt  site")
+}

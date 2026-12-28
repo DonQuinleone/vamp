@@ -154,6 +154,22 @@ test "terminals get fresh ids in order and the project keeps its front terminal"
     assert r.workspace.locate(7u64) == .None
 }
 
+test "kept ids stay as they were saved, so the layouts and the session host still match" {
+    let r = restore(saved(), .Terminals, 1u64, "/home/u", true)
+    assert r.spawns[0].id == 7u64 && r.spawns[3].id == 20u64
+    assert r.next_id == 21u64
+    assert r.workspace.projects[1].terms == [7u64, 9u64, 12u64]
+    assert r.layouts[0].ids() == [9u64, 12u64]
+}
+
+test "kept ids that clash or are out of range get fresh ones" {
+    let s = Saved { projects: [SavedProject { name: "Site", terms: [SavedTerm { id: 5u64 }, SavedTerm { id: 5u64 }, SavedTerm { id: 0u64 }, SavedTerm { id: std.u64.MAX }] }] }
+    let r = restore(s, .Terminals, 1u64, "/home/u", true)
+    assert r.spawns[0].id == 5u64
+    assert r.spawns[1].id == 6u64 && r.spawns[2].id == 7u64 && r.spawns[3].id == 8u64
+    assert r.next_id == 9u64
+}
+
 test "a terminal with no folder of its own opens in its project's" {
     let s = Saved { projects: [SavedProject { name: "Site", folder: "/srv/example.com", terms: [SavedTerm { id: 1u64 }] }] }
     let r = restore(s, .Terminals, 1u64, "/home/u")
