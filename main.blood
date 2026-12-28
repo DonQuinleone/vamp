@@ -20,6 +20,7 @@ pub fn main() -> u8 {
             std.sys.Process.ignore_sigpipe()
             let opts = parse_options(std.os.args().view_of())
             if opts.list_hosts is .Some(json) { return list_hosts(json) }
+            if opts.hold { return keep_terminals() }
             run(opts)
         }
     }

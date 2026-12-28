@@ -6,6 +6,8 @@ pub const SAVE_AFTER_NS: u64 = 200_000_000u64
 const FILE_NAME: str = "projects.json"
 /// A layout nested deeper than this is a broken file, not a window.
 const DEPTH_MAX: u64 = 64u64
+/// Saved ids at or above this are a broken file, and get fresh ones rather than kept.
+const KEPT_ID_MAX: u64 = 4_294_967_296u64
 
 @derive(std.Json)
 pub struct SavedTerm {
@@ -312,9 +314,20 @@ pub fn Restored.read_history(mut r: Restored, dir: str) needs { std.sys.Fs } {
 }
 
 /// Turns what was saved into a workspace and layouts under fresh ids from `first_id`, and the terminals to start.
-pub fn restore(s: Saved, opens: Opens, first_id: u64, home: str) -> Restored {
+/// With `keep_ids` each terminal keeps the id it was saved under, so one the session host kept running is found again.
+pub fn restore(s: Saved, opens: Opens, first_id: u64, home: str, keep_ids: bool = false) -> Restored {
     let w = Workspace {}
     let r = Restored { workspace: Workspace {}, next_id: first_id, sidebar: s.sidebar.clone(), window: s.window.clone() }
+    if keep_ids {
+        for p in s.projects {
+            for t in p.terms {
+                if t.id < KEPT_ID_MAX && t.id >= r.next_id {
+                    r.next_id = t.id + 1u64
+                }
+            }
+        }
+    }
+    let taken: Set<u64> = Set.new()
     match opens {
         .Home => {}
         .Chosen(list) => {
@@ -341,8 +354,13 @@ pub fn restore(s: Saved, opens: Opens, first_id: u64, home: str) -> Restored {
         for pi in 0..s.projects.len() {
             let sp = s.projects[pi]
             for t in sp.terms {
-                let id = r.next_id
-                r.next_id += 1u64
+                let id = if keep_ids && t.id > 0u64 && t.id < KEPT_ID_MAX && !taken.contains(t.id) {
+                    t.id
+                } else {
+                    r.next_id += 1u64
+                    r.next_id - 1u64
+                }
+                let _ = taken.insert(id)
                 let cwd = if t.cwd.is_empty() { sp.folder.clone() } else { t.cwd.clone() }
                 r.spawns.push(Spawn { id, was: t.id, project: pi, name: t.name.clone(), cwd, command: t.command.clone(), kind: kind_of(t.kind) })
                 w.projects[pi].terms.push(id)
@@ -423,9 +441,9 @@ fn graft(l: SavedLayout, n: u64, depth: u64, ids: Map<u64, (u64, u64)>, mut seen
 }
 
 /// Reads the file and the scrollback and restores them, in one go.
-pub fn open(path: str, history: str, opens: Opens, first_id: u64, home: str) -> Restored needs { std.sys.Fs } {
+pub fn open(path: str, history: str, opens: Opens, first_id: u64, home: str, keep_ids: bool = false) -> Restored needs { std.sys.Fs } {
     let loaded = load_saved(path)
-    let r = restore(loaded.saved, opens, first_id, home)
+    let r = restore(loaded.saved, opens, first_id, home, keep_ids)
     r.readable = loaded.readable
     r.read_history(history)
     r

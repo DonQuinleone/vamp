@@ -1,0 +1,451 @@
+namespace vamp
+
+const KEEPER_READ_CAP: u64 = 65_536u64
+const KEEPER_TICK_NS: u64 = 1_000_000_000u64
+/// How long a host with nothing to do waits for Vamp to connect before it leaves.
+const KEEPER_GRACE_NS: u64 = 10_000_000_000u64
+const SEND_WAITS: u64 = 200u64
+
+/// A terminal the host keeps running, and the connection showing it, if any.
+priv struct Kept {
+    id: u64
+    session: Option<ui.terminal.LocalSession> = .None
+    pty: i32 = -1i32
+    term: vt.Terminal
+    conn: i32 = -1i32
+}
+
+priv struct Conn {
+    fd: i32
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// The program and arguments that start a terminal: a login shell, running `command` if given.
+pub fn login_shell(command: Option<str>) -> (str, Vec<str>) needs { std.sys.Env } {
+    let program = std.sys.Env.var("SHELL") ?? "/bin/sh"
+    let args: Vec<str> = match command {
+        .Some(c) => ["-lc", c.clone()]
+        .None => ["-l"]
+    }
+    (program, args)
+}
+
+/// Writes all of `bytes` to socket `fd`, waiting a little for room. False once the peer has gone.
+pub fn sock_send(fd: i32, bytes: [u8]) -> bool needs { std.os.Libc } {
+    let at = 0u64
+    let waits = 0u64
+    while at < bytes.len {
+        let r: Result<i64, i32> = try { .Ok(std.os.Libc.write(fd, bytes[at..bytes.len])?) } catch { std.os.Errno { code } => .Err(code) }
+        match r {
+            .Ok(n) => {
+                if n <= 0i64 {
+                    return false
+                }
+                at += n.to_u64()
+            }
+            .Err(code) => {
+                if code == std.os.EAGAIN && waits < SEND_WAITS {
+                    waits += 1u64
+                    let fds = std.os.poll_batch(fd, std.os.POLLOUT)
+                    let _ = try { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), 10i32)? } catch { _ => 0i32 }
+                } else if code != std.os.EINTR {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Reads what has arrived on non-blocking socket `fd` into `into`. False once the peer has closed.
+pub fn sock_take(fd: i32, mut into: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    let scratch = std.buf.filled<u8>(KEEPER_READ_CAP, 0u8)
+    loop {
+        let r: Result<i64, i32> = try {
+            let dst: [u8] = std.buf.slice_mut<u8>(mut scratch, 0u64, KEEPER_READ_CAP)
+            .Ok(std.os.Libc.read(fd, mut dst)?)
+        } catch {
+            std.os.Errno { code } => .Err(code)
+        }
+        match r {
+            .Ok(n) => {
+                if n <= 0i64 {
+                    return false
+                }
+                into.push_bytes(std.buf.slice<u8>(scratch, 0u64, n.to_u64()))
+            }
+            .Err(code) => {
+                if code == std.os.EAGAIN {
+                    return true
+                } else if code != std.os.EINTR {
+                    return false
+                }
+            }
+        }
+    }
+}
+
+pub fn sock_close(fd: i32) needs { std.os.Libc } {
+    if fd >= 0i32 {
+        let _ = try { std.os.close(std.os.from_raw(fd))? } catch { _ => {} }
+    }
+}
+
+/// Connects to the host at `path`, as a non-blocking socket.
+pub fn sock_connect(path: str) -> Option<i32> needs { std.os.Libc } {
+    let fd = try { std.os.into_raw(std.os.unix_connect(path)?) } catch { _ => return .None }
+    let _ = try { std.os.fcntl_nonblocking(fd, true)? } catch { _ => {} }
+    .Some(fd)
+}
+
+/// Reads one message from `fd`, waiting up to a second for it.
+pub fn sock_answer(fd: i32, mut rx: std.bytes.Bytes) -> Option<Hold> needs { std.os.Libc } {
+    for _ in 0..100 {
+        let alive = sock_take(fd, mut rx)
+        let got: Option<Hold> = try { take_hold(mut rx)? } catch { _ => return .None }
+        if got is .Some(_) || !alive {
+            return got
+        }
+        let fds = std.os.poll_batch(fd, std.os.POLLIN)
+        let _ = try { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), 10i32)? } catch { _ => 0i32 }
+    }
+    .None
+}
+
+/// Makes the host's folder, private to the user.
+priv fn keeper_dir(path: str) -> bool needs { std.sys.Fs } {
+    let dir = try { std.path.parent(path)? } catch { _ => return false }
+    let parent = try { std.path.parent(dir)? } catch { _ => "" }
+    if !parent.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { _ => {} }
+    }
+    let _ = try { std.sys.Fs.create_dir_mode(dir, 448u32)? } catch { _ => {} }
+    try { std.sys.Fs.exists(dir)? } catch { _ => false }
+}
+
+/// Listens at `path`, clearing a socket a dead host left behind. None when another host is running.
+priv fn keeper_listen(path: str) -> Option<i32> needs { std.os.Libc, std.sys.Fs } {
+    for _ in 0..2 {
+        let made: Option<i32> = try { .Some(std.os.into_raw(std.os.unix_listen_with_mode(path, 16i32, 384u32)?)) } catch { _ => .None }
+        if made is .Some(fd) {
+            let _ = try { std.os.fcntl_nonblocking(fd, true)? } catch { _ => {} }
+            return .Some(fd)
+        }
+        if sock_connect(path) is .Some(other) {
+            sock_close(other)
+            return .None
+        }
+        let _ = try { std.sys.Fs.remove(path)? } catch { _ => {} }
+    }
+    .None
+}
+
+/// Runs the session host: `vamp --hold`. It owns the terminals Vamp keeps running and leaves once it keeps none.
+pub fn keep_terminals() -> u8 needs {
+    pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock,
+} {
+    let .Some(path) = hold_path() else { return 1u8 }
+    if !keeper_dir(path) {
+        return 1u8
+    }
+    let .Some(listener) = keeper_listen(path) else { return 0u8 }
+    let poller = try { std.sys.Poll.open()? } catch {
+        _ => {
+            sock_close(listener)
+            return 1u8
+        }
+    }
+    keeper_watch(mut poller, listener)
+    let owned = std.os.from_raw(listener)
+    let kept: Vec<Kept> = []
+    let conns: Vec<Conn> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let idle_since = std.sys.Clock.now()
+    loop {
+        events.clear()
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(KEEPER_TICK_NS))? } catch { _ => 0u64 }
+        for e in events {
+            let fd = e.token.raw.to_i32()
+            if fd == listener {
+                keeper_accept(mut poller, owned, mut conns)
+            } else if keeper_conn(conns, fd) is .Some(ci) {
+                keeper_hear(mut poller, ci, mut conns, mut kept)
+            } else if keeper_pty(kept, fd) is .Some(ki) {
+                keeper_pump(mut poller, ki, mut kept)
+            }
+        }
+        if !kept.is_empty() || !conns.is_empty() {
+            idle_since = std.sys.Clock.now()
+        } else if std.sys.Clock.now() - idle_since > KEEPER_GRACE_NS {
+            break
+        }
+    }
+    for k in move kept {
+        let Kept { session, .. } = move k
+        if move session is .Some(left) {
+            let _ = left.kill_and_close()
+        }
+    }
+    let _ = try { std.sys.Poll.close(mut poller)? } catch { _ => {} }
+    let _ = try { std.os.close(move owned)? } catch { _ => {} }
+    let _ = try { std.sys.Fs.remove(path)? } catch { _ => {} }
+    0u8
+}
+
+priv fn keeper_watch(mut poller: std.sys.Poller, fd: i32) needs { std.sys.Poll } {
+    let _ = try { std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))? } catch { _ => {} }
+}
+
+priv fn keeper_unwatch(mut poller: std.sys.Poller, fd: i32) needs { std.sys.Poll } {
+    let _ = try { std.sys.Poll.deregister(mut poller, fd)? } catch { _ => {} }
+}
+
+priv fn keeper_conn(conns: Vec<Conn>, fd: i32) -> Option<u64> {
+    for i in 0..conns.len() {
+        if conns[i].fd == fd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn keeper_pty(kept: Vec<Kept>, fd: i32) -> Option<u64> {
+    for i in 0..kept.len() {
+        if kept[i].pty == fd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn keeper_find(kept: Vec<Kept>, id: u64) -> Option<u64> {
+    for i in 0..kept.len() {
+        if kept[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn keeper_accept(mut poller: std.sys.Poller, listener: std.os.Fd, mut conns: Vec<Conn>) needs { std.os.Libc, std.sys.Poll } {
+    let fd = try { std.os.into_raw(std.os.unix_accept(listener)?) } catch { _ => return }
+    let _ = try { std.os.fcntl_nonblocking(fd, true)? } catch { _ => {} }
+    keeper_watch(mut poller, fd)
+    conns.push(Conn { fd })
+}
+
+/// Drops connection `ci`. The terminal it showed keeps running.
+priv fn keeper_drop(mut poller: std.sys.Poller, ci: u64, mut conns: Vec<Conn>, mut kept: Vec<Kept>) needs { std.os.Libc, std.sys.Poll } {
+    let fd = conns[ci].fd
+    let _ = conns.remove(ci) catch { _ => return }
+    for i in 0..kept.len() {
+        if kept[i].conn == fd {
+            kept[i].conn = -1i32
+        }
+    }
+    keeper_unwatch(mut poller, fd)
+    sock_close(fd)
+}
+
+priv fn keeper_hear(mut poller: std.sys.Poller, ci: u64, mut conns: Vec<Conn>, mut kept: Vec<Kept>) needs {
+    pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Poll,
+} {
+    let fd = conns[ci].fd
+    let alive = sock_take(fd, mut conns[ci].rx)
+    loop {
+        let .Some(i) = keeper_conn(conns, fd) else { return }
+        let msg: Option<Hold> = try { take_hold(mut conns[i].rx)? } catch { _ => .Some(Hold.Exited) }
+        let .Some(m) = msg else { break }
+        match m {
+            .Open(o) => keeper_open(mut poller, fd, o, mut conns, mut kept)
+            .List => {
+                let ids: Vec<u64> = []
+                for k in kept {
+                    ids.push(k.id)
+                }
+                let _ = sock_send(fd, Hold.Ids(ids).encode().view_of())
+            }
+            .Input(bytes) => {
+                if keeper_shown(kept, fd) is .Some(k) {
+                    if move std.mem.take(mut kept[k].session) is .Some(session) {
+                        let _ = session.send(bytes.view_of()) catch { _ => 0u64 }
+                        keeper_put(mut kept[k], move session)
+                    }
+                }
+            }
+            .Resize(s) => {
+                if keeper_shown(kept, fd) is .Some(k) {
+                    keeper_resize(mut kept[k], s)
+                }
+            }
+            .Kill => {
+                if keeper_shown(kept, fd) is .Some(k) {
+                    keeper_end(mut poller, k, mut kept, true)
+                }
+            }
+            .Keep(ids) => {
+                let k = 0u64
+                while k < kept.len() {
+                    if ids.contains(kept[k].id) {
+                        k += 1u64
+                    } else {
+                        keeper_end(mut poller, k, mut kept, true)
+                    }
+                }
+            }
+            .Exited => {
+                alive = false
+                break
+            }
+            _ => {}
+        }
+    }
+    if !alive {
+        if keeper_conn(conns, fd) is .Some(i) {
+            keeper_drop(mut poller, i, mut conns, mut kept)
+        }
+    }
+}
+
+priv fn keeper_put(mut k: Kept, move session: ui.terminal.LocalSession) needs { pty.PtySys, std.os.Libc } {
+    let old = std.mem.replace(mut k.session, .Some(move session))
+    if move old is .Some(stale) {
+        let _ = stale.kill_and_close()
+    }
+}
+
+priv fn keeper_shown(kept: Vec<Kept>, conn: i32) -> Option<u64> {
+    for i in 0..kept.len() {
+        if kept[i].conn == conn {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn keeper_resize(mut k: Kept, s: HoldSize) needs { pty.PtySys } {
+    let size = vt.GridSize { rows: std.num.max(s.rows, 1u64), cols: std.num.max(s.cols, 1u64) }
+    let pixels: Option<vt.PixelSize> = if s.width > 0u64 && s.height > 0u64 {
+        .Some(vt.PixelSize { width: s.width.to_u32(), height: s.height.to_u32() })
+    } else {
+        .None
+    }
+    k.term.resize_with_pixels(size, pixels)
+    if k.session is .Some(session) {
+        session.resize(size, pixels) catch { _ => {} }
+    }
+}
+
+/// Shows terminal `o.id` on connection `fd`, starting it if the host has none, and sends what it shows now.
+priv fn keeper_open(mut poller: std.sys.Poller, fd: i32, o: HoldOpen, mut conns: Vec<Conn>, mut kept: Vec<Kept>) needs {
+    pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Poll,
+} {
+    let size = HoldSize { rows: o.rows, cols: o.cols }
+    if keeper_find(kept, o.id) is .Some(k) {
+        let old = kept[k].conn
+        if old >= 0i32 && old != fd {
+            if keeper_conn(conns, old) is .Some(oi) {
+                keeper_drop(mut poller, oi, mut conns, mut kept)
+            }
+        }
+        kept[k].conn = fd
+        keeper_resize(mut kept[k], size)
+        let _ = sock_send(fd, Hold.Output(replay(mut kept[k].term)).encode().view_of())
+        return
+    }
+    let (program, args) = login_shell(o.command)
+    let grid = vt.GridSize { rows: std.num.max(o.rows, 1u64), cols: std.num.max(o.cols, 1u64) }
+    let res: Result<ui.terminal.LocalSession, std.sys.IoError> = try {
+        Result.Ok(ui.terminal.LocalSession.spawn(program, args.view_of(), o.cwd, grid)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match move res {
+        .Ok(session) => {
+            let pty_fd = session.wait_handle().as_raw_fd() ?? -1i32
+            kept.push(Kept { id: o.id, session: .Some(move session), pty: pty_fd, term: vt.Terminal.new(grid.rows, grid.cols), conn: fd })
+            if pty_fd >= 0i32 {
+                keeper_watch(mut poller, pty_fd)
+            }
+        }
+        .Err(_) => {
+            let _ = sock_send(fd, Hold.Exited.encode().view_of())
+        }
+    }
+}
+
+/// Ends terminal `k`, telling the connection showing it unless it asked.
+priv fn keeper_end(mut poller: std.sys.Poller, k: u64, mut kept: Vec<Kept>, kill: bool) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+    let gone = kept.remove(k) catch { _ => return }
+    if gone.pty >= 0i32 {
+        keeper_unwatch(mut poller, gone.pty)
+    }
+    let Kept { session, conn, .. } = move gone
+    if move session is .Some(s) {
+        let _ = if kill { s.kill_and_close() } else { s.close() }
+    }
+    if !kill && conn >= 0i32 {
+        let _ = sock_send(conn, Hold.Exited.encode().view_of())
+    }
+}
+
+/// Passes on what terminal `k`'s program wrote, keeping its screen up to date for the next attach.
+priv fn keeper_pump(mut poller: std.sys.Poller, k: u64, mut kept: Vec<Kept>) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+    let rx = std.bytes.Bytes.with_capacity(KEEPER_READ_CAP)
+    let alive = true
+    if move std.mem.take(mut kept[k].session) is .Some(session) {
+        loop {
+            let got = session.poll_read(mut rx) catch { _ => ui.terminal.PollRead.Eof }
+            match got {
+                .Ready(_) => {}
+                .Pending => break
+                .Eof => {
+                    alive = false
+                    break
+                }
+            }
+        }
+        keeper_put(mut kept[k], move session)
+    }
+    if !rx.is_empty() {
+        kept[k].term.feed(rx.view_of())
+        let drained: Vec<vt.Event> = []
+        kept[k].term.drain_events(mut drained)
+        if kept[k].conn >= 0i32 {
+            let _ = sock_send(kept[k].conn, Hold.Output(std.bytes.Bytes.into_vec(move rx)).encode().view_of())
+        }
+    }
+    if !alive {
+        keeper_end(mut poller, k, mut kept, false)
+    }
+}
+
+/// What a fresh pane needs to show the terminal as it is: the main screen and its scrollback, the
+/// full-screen program's screen over it if one is running, the modes it set, and the title.
+pub fn replay(mut t: vt.Terminal) -> Vec<u8> {
+    let out = ""
+    let alt = t.modes.screen is .Alternate
+    if alt {
+        t.modes.screen = .Primary
+    }
+    out.push(t.format_vt(vt.DEFAULT_PERSIST_ROWS))
+    if alt {
+        t.modes.screen = .Alternate
+        out.push("\x1b[?1049h\x1b[H\x1b[2J")
+        out.push(t.format_vt(0u64))
+    }
+    let m = t.modes
+    if m.app_cursor { out.push("\x1b[?1h") }
+    if m.app_keypad { out.push("\x1b=") }
+    if m.bracketed_paste { out.push("\x1b[?2004h") }
+    if m.focus_events { out.push("\x1b[?1004h") }
+    for bit in [1000u64, 1002u64, 1003u64] {
+        if m.has_mouse_tracking_bit(bit) { out.push("\x1b[?${bit}h") }
+    }
+    if m.has_mouse_encoding_bit(1006u64) { out.push("\x1b[?1006h") }
+    let title = t.title()
+    if !title.is_empty() {
+        out.push("\x1b]2;${title}\x07")
+    }
+    std.bytes.of_str(out)
+}
