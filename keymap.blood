@@ -1,0 +1,372 @@
+namespace vamp
+
+/// One key press with its modifiers, normalised so a binding and an event compare equal.
+@derive(Copy, Eq, Show)
+pub struct Chord {
+    pub key: ui.KeyIn
+    pub cmd: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+}
+
+pub struct Binding {
+    pub keys: Vec<Chord>
+    pub action: str
+}
+
+/// What a key press means, given the keys pressed before it.
+@derive(Eq, Show)
+pub enum Match {
+    Nothing
+    /// The start of a longer sequence, such as the tmux prefix.
+    Prefix
+    Action(str)
+}
+
+pub struct Keymap {
+    pub bindings: Vec<Binding> = []
+}
+
+const SHIFT_FROM: str = "`1234567890-=[]\\;',./"
+const SHIFT_TO: str = "~!@#$%^&*()_+{}|:\"<>?"
+
+fn byte_index(s: str, ch: u32) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i).to_u32() == ch {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn shifted_symbol(ch: u32) -> Option<u32> {
+    let .Some(i) = byte_index(SHIFT_FROM, ch) else { return .None }
+    .Some(SHIFT_TO.byte(i).to_u32())
+}
+
+fn is_shifted_symbol(ch: u32) -> bool {
+    byte_index(SHIFT_TO, ch) is .Some(_)
+}
+
+/// Normalises a key event. Letters compare in lower case; a shifted symbol stands for itself, so
+/// Cmd+Shift+] and Cmd+} are the same chord.
+pub fn chord_of(key: ui.KeyIn, m: ui.Mods) -> Chord {
+    let c = Chord { key, cmd: m.cmd, ctrl: m.ctrl, alt: m.opt, shift: m.shift }
+    if key is .Char { ch } {
+        let k = ch
+        if k >= 65u32 && k <= 90u32 {
+            k += 32u32
+        }
+        if c.shift {
+            if shifted_symbol(k) is .Some(s) {
+                k = s
+            }
+        }
+        if is_shifted_symbol(k) {
+            c.shift = false
+        }
+        c.key = .Char { ch: k }
+    }
+    c
+}
+
+fn named_key(name: str) -> Option<ui.KeyIn> {
+    match name {
+        "Up" => .Some(.Up)
+        "Down" => .Some(.Down)
+        "Left" => .Some(.Left)
+        "Right" => .Some(.Right)
+        "Return" | "Enter" => .Some(.Enter)
+        "Escape" | "Esc" => .Some(.Escape)
+        "Tab" => .Some(.Tab)
+        "Space" => .Some(.Space)
+        "Home" => .Some(.Home)
+        "End" => .Some(.End)
+        "PgUp" | "PageUp" => .Some(.PageUp)
+        "PgDown" | "PageDown" => .Some(.PageDown)
+        "Backspace" => .Some(.Backspace)
+        "Delete" => .Some(.Delete)
+        "Insert" => .Some(.Insert)
+        _ => {
+            if name.len() >= 2 && name.starts_with("F") {
+                let n = std.num.parse_u64(name[1..name.len()]) ?? 0u64
+                if n >= 1 && n <= 12 {
+                    return .Some(.F { n: n.to_u8() })
+                }
+            }
+            if name.len() == 1 {
+                return .Some(.Char { ch: name.byte(0).to_u32() })
+            }
+            .None
+        }
+    }
+}
+
+/// Parses one chord such as `Mod+Shift+T` or `Mod++`. `Mod` is Cmd on macOS, and Ctrl+Shift on
+/// Linux, where `Mod+Shift` becomes Ctrl+Alt+Shift.
+pub fn parse_chord(spec: str, mac: bool) -> Option<Chord> {
+    // Words are separated by `+`; a `+` where a word should start is the plus key itself.
+    let all: Vec<str> = []
+    let start = 0u64
+    let i = 0u64
+    while i < spec.len() {
+        if spec.byte(i) == 43u8 {
+            if i == start {
+                all.push("+")
+                i += 1u64
+                if i < spec.len() && spec.byte(i) == 43u8 {
+                    i += 1u64
+                }
+                start = i
+                continue
+            }
+            all.push(spec[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < spec.len() {
+        all.push(spec[start..spec.len()].clone())
+    }
+    if all.is_empty() {
+        return .None
+    }
+    let c = Chord { key: .Escape }
+    let has_mod = false
+    for i in 0..all.len() - 1u64 {
+        match all[i] {
+            "Mod" => has_mod = true
+            "Cmd" | "Super" => c.cmd = true
+            "Ctrl" => c.ctrl = true
+            "Alt" | "Option" | "Opt" => c.alt = true
+            "Shift" => c.shift = true
+            _ => return .None
+        }
+    }
+    if has_mod {
+        if mac {
+            c.cmd = true
+        } else {
+            if c.shift {
+                c.alt = true
+            }
+            c.ctrl = true
+            c.shift = true
+        }
+    }
+    let .Some(key) = named_key(all[all.len() - 1u64]) else { return .None }
+    .Some(chord_of(key, ui.Mods { cmd: c.cmd, ctrl: c.ctrl, opt: c.alt, shift: c.shift }))
+}
+
+/// Parses a binding: chords separated by spaces, optionally starting `mac:` or `linux:`.
+/// Returns `None` for a binding meant for the other platform.
+pub fn parse_keys(spec: str, mac: bool) -> Option<Vec<Chord>> {
+    let body = spec.clone()
+    if spec.starts_with("mac:") {
+        if !mac { return .None }
+        body = spec[4..spec.len()].clone()
+    } else if spec.starts_with("linux:") {
+        if mac { return .None }
+        body = spec[6..spec.len()].clone()
+    }
+    let keys: Vec<Chord> = []
+    for word in body.split(" ") {
+        if word.is_empty() {
+            continue
+        }
+        let .Some(c) = parse_chord(word, mac) else { return .None }
+        keys.push(c)
+    }
+    if keys.is_empty() { .None } else { .Some(keys) }
+}
+
+fn standard_table() -> Vec<(str, str)> {
+    [
+        ("Mod+K", "search"), ("Mod+Up", "previous-command"), ("Mod+Down", "next-command"),
+        ("Mod+Shift+Up", "extend-previous"), ("Mod+Shift+Down", "extend-next"),
+        ("Mod+C", "copy"), ("Mod+Shift+C", "copy-with-command"), ("Mod+V", "paste"),
+        ("Mod+J", "commands"), ("Mod+L", "links"), ("Mod+O", "hosts"), ("Mod+,", "settings"),
+        ("Mod+?", "shortcuts"), ("Mod+Q", "quit"), ("mac:Mod+M", "minimise"),
+        ("mac:Ctrl+Mod+F", "full-screen"), ("linux:F11", "full-screen"),
+        ("Mod+T", "new-shell"), ("Mod+Shift+T", "new-tool"), ("Mod+W", "close-terminal"),
+        ("Mod+D", "split-right"), ("Mod+Shift+D", "split-down"),
+        ("mac:Ctrl+Mod+Left", "go-left"), ("mac:Ctrl+Mod+Right", "go-right"),
+        ("mac:Ctrl+Mod+Up", "go-up"), ("mac:Ctrl+Mod+Down", "go-down"),
+        ("linux:Ctrl+Alt+Left", "go-left"), ("linux:Ctrl+Alt+Right", "go-right"),
+        ("linux:Ctrl+Alt+Up", "go-up"), ("linux:Ctrl+Alt+Down", "go-down"),
+        ("mac:Ctrl+Mod+=", "bigger-split"), ("mac:Ctrl+Mod++", "bigger-split"), ("mac:Ctrl+Mod+-", "smaller-split"),
+        ("linux:Ctrl+Alt+=", "bigger-split"), ("linux:Ctrl+Alt++", "bigger-split"), ("linux:Ctrl+Alt+-", "smaller-split"),
+        ("Mod+Shift+Return", "zoom-split"), ("Mod+N", "new-project"), ("Mod+R", "rename"),
+        ("Mod+B", "toggle-projects"), ("Mod+Shift+B", "compact-projects"), ("mac:Mod+/", "toggle-status-bar"),
+        ("mac:Mod+Alt+B", "collapse-project"), ("linux:Alt+Shift+B", "collapse-project"),
+        ("mac:Mod+Alt+Up", "move-up"), ("mac:Mod+Alt+Down", "move-down"),
+        ("linux:Alt+Shift+Up", "move-up"), ("linux:Alt+Shift+Down", "move-down"),
+        ("mac:Mod+Alt+Shift+Up", "move-project-up"), ("mac:Mod+Alt+Shift+Down", "move-project-down"),
+        ("linux:Alt+Shift+PgUp", "move-project-up"), ("linux:Alt+Shift+PgDown", "move-project-down"),
+        ("mac:Mod+Alt+Right", "wider-projects"), ("mac:Mod+Alt+Left", "narrower-projects"),
+        ("linux:Alt+Shift+Right", "wider-projects"), ("linux:Alt+Shift+Left", "narrower-projects"),
+        ("mac:Mod+]", "next-terminal"), ("mac:Mod+[", "previous-terminal"),
+        ("mac:Mod+}", "next-project"), ("mac:Mod+{", "previous-project"),
+        ("linux:Mod+Right", "next-terminal"), ("linux:Mod+Left", "previous-terminal"),
+        ("linux:Mod+Shift+Right", "next-project"), ("linux:Mod+Shift+Left", "previous-project"),
+        ("mac:Mod+=", "bigger"), ("mac:Mod++", "bigger"), ("mac:Mod+-", "smaller"), ("mac:Mod+0", "normal-size"),
+        ("linux:Ctrl+=", "bigger"), ("linux:Ctrl++", "bigger"), ("linux:Ctrl+-", "smaller"), ("linux:Ctrl+0", "normal-size"),
+        ("Shift+PgUp", "page-up"), ("Shift+PgDown", "page-down"), ("Shift+Home", "top"), ("Shift+End", "bottom"),
+    ]
+}
+
+fn tmux_table() -> Vec<(str, str)> {
+    [
+        ("Ctrl+B Ctrl+B", "send-prefix"), ("Ctrl+B ]", "paste"), ("Ctrl+B c", "new-shell"),
+        ("Ctrl+B &", "close-terminal"), ("Ctrl+B x", "close-terminal"), ("Ctrl+B %", "split-right"),
+        ("Ctrl+B \"", "split-down"), ("Ctrl+B Left", "go-left"), ("Ctrl+B Right", "go-right"),
+        ("Ctrl+B Up", "go-up"), ("Ctrl+B Down", "go-down"), ("Ctrl+B z", "zoom-split"),
+        ("Ctrl+B n", "next-terminal"), ("Ctrl+B p", "previous-terminal"), ("Ctrl+B )", "next-project"),
+        ("Ctrl+B (", "previous-project"), ("Ctrl+B ,", "rename"), ("Ctrl+B w", "search"),
+        ("Ctrl+B s", "toggle-projects"), ("Ctrl+B [", "commands"),
+    ]
+}
+
+/// The built-in shortcuts for `set` (`standard` or `tmux`), with numbered terminals and projects.
+pub fn Keymap.builtin(set: str, mac: bool) -> Keymap {
+    let k = Keymap {}
+    for (spec, action) in standard_table() {
+        k.bind(spec, action, mac)
+    }
+    for n in 1..=9u64 {
+        if mac {
+            k.bind("Mod+${n}", "terminal-${n}", mac)
+            k.bind("Mod+Alt+${n}", "project-${n}", mac)
+        } else {
+            k.bind("Alt+${n}", "terminal-${n}", mac)
+            k.bind("Ctrl+Alt+${n}", "project-${n}", mac)
+        }
+    }
+    if set == "tmux" {
+        for (spec, action) in tmux_table() {
+            k.bind(spec, action, mac)
+        }
+        for n in 1..=9u64 {
+            k.bind("Ctrl+B ${n}", "terminal-${n}", mac)
+        }
+    }
+    k
+}
+
+/// Binds `spec` to `action`, replacing whatever it was bound to.
+pub fn Keymap.bind(mut k: Keymap, spec: str, action: str, mac: bool) {
+    let .Some(keys) = parse_keys(spec, mac) else { return }
+    k.unbind_keys(keys.view_of())
+    k.bindings.push(Binding { keys: move keys, action: action.clone() })
+}
+
+fn Keymap.unbind_keys(mut k: Keymap, keys: [Chord]) {
+    let i = k.bindings.len()
+    while i > 0 {
+        i -= 1u64
+        if k.bindings[i].keys.view_of() == keys {
+            let _ = k.bindings.remove(i) catch { _ => return }
+        }
+    }
+}
+
+/// Removes a shortcut, as `null` does in the settings.
+pub fn Keymap.unbind(mut k: Keymap, spec: str, mac: bool) {
+    if parse_keys(spec, mac) is .Some(keys) {
+        k.unbind_keys(keys.view_of())
+    }
+}
+
+/// What pressing `next` after `pending` means.
+pub fn Keymap.lookup(k: Keymap, pending: [Chord], next: Chord) -> Match {
+    let n = pending.len() + 1u64
+    let prefix = false
+    for b in k.bindings {
+        if b.keys.len() < n {
+            continue
+        }
+        let same = true
+        for i in 0..pending.len() {
+            if b.keys[i] != pending[i] {
+                same = false
+                break
+            }
+        }
+        if !same || b.keys[n - 1u64] != next {
+            continue
+        }
+        if b.keys.len() == n {
+            return .Action(b.action.clone())
+        }
+        prefix = true
+    }
+    if prefix { .Prefix } else { .Nothing }
+}
+
+/// The first shortcut for `action`, for menus and the shortcut list.
+pub fn Keymap.keys_for(k: Keymap, action: str) -> Option<Vec<Chord>> {
+    for b in k.bindings {
+        if b.action == action {
+            return .Some(b.keys.clone())
+        }
+    }
+    .None
+}
+
+/// How a chord is written, in the platform's own way (⌘⇧T on macOS, Ctrl+Shift+T on Linux).
+pub fn chord_label(c: Chord, mac: bool) -> str {
+    let s = ""
+    if mac {
+        if c.ctrl { s.push("⌃") }
+        if c.alt { s.push("⌥") }
+        if c.shift { s.push("⇧") }
+        if c.cmd { s.push("⌘") }
+    } else {
+        if c.ctrl { s.push("Ctrl+") }
+        if c.alt { s.push("Alt+") }
+        if c.shift { s.push("Shift+") }
+        if c.cmd { s.push("Super+") }
+    }
+    s.push(key_label(c.key, mac))
+    s
+}
+
+fn key_label(k: ui.KeyIn, mac: bool) -> str {
+    match k {
+        .Up => if mac { "↑" } else { "Up" }
+        .Down => if mac { "↓" } else { "Down" }
+        .Left => if mac { "←" } else { "Left" }
+        .Right => if mac { "→" } else { "Right" }
+        .Enter => if mac { "↩" } else { "Return" }
+        .Escape => "Esc"
+        .Tab => "Tab"
+        .Space => "Space"
+        .Home => "Home"
+        .End => "End"
+        .PageUp => "Page Up"
+        .PageDown => "Page Down"
+        .Backspace => "Backspace"
+        .Delete => "Delete"
+        .Insert => "Insert"
+        .F { n } => "F${n}"
+        .Char { ch } => {
+            let up = ch
+            if up >= 97u32 && up <= 122u32 {
+                up -= 32u32
+            }
+            let s = ""
+            s.push_char(std.text.Char(up))
+            s
+        }
+        .Hotkey { .. } => ""
+    }
+}
+
+pub fn keys_label(keys: [Chord], mac: bool) -> str {
+    let parts: Vec<str> = []
+    for c in keys {
+        parts.push(chord_label(c, mac))
+    }
+    std.text.join(parts, " ")
+}
