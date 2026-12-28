@@ -1069,7 +1069,7 @@ fn window_work(mut app: App, mut sessions: Sessions, mut sh: ui.Window) needs {
                         app.held_paste = .Some((id, text))
                         open_palette(mut app, .Confirm, now)
                     } else {
-                        app.terms[i].input(.Paste(text), now, mut app.out)
+                        paste_into(mut app, i, text)
                     }
                 }
             }
@@ -1347,7 +1347,7 @@ fn choose_at(mut app: App, k: u64, now: u64) {
         if value == "paste:yes" {
             if std.mem.take(mut app.held_paste) is .Some((id, text)) {
                 if find(app, id) is .Some(i) {
-                    app.terms[i].input(.Paste(text), now, mut app.out)
+                    paste_into(mut app, i, text)
                 }
             }
         }
@@ -1587,7 +1587,7 @@ fn run_macro(mut app: App, name: str, now: u64) {
     match m.then {
         "here" => {
             if front_index(app) is .Some(i) {
-                app.terms[i].input(.Paste(m.command.clone()), now, mut app.out)
+                paste_into(mut app, i, m.command)
                 app.enters.push((app.terms[i].id, now + ENTER_AFTER_NS))
             }
         }
@@ -1635,7 +1635,7 @@ fn macro_output(mut app: App, mut sh: ui.Window, id: u64, command: str, cwd: str
                 if runs_at_once(app.terms[i], text) {
                     app.message = "${name} printed several lines, and this program would run each one, so nothing was typed"
                 } else {
-                    app.terms[i].input(.Paste(text), now, mut app.out)
+                    paste_into(mut app, i, text)
                     app.message = ""
                 }
             }
@@ -1658,13 +1658,33 @@ fn clear_secret(mut app: App, mut sh: ui.Window) needs { ui.WindowHost } {
 }
 
 
+/// Types `text` into terminal `i` as a paste. Vamp asks first itself, so this skips the pane's own question.
+fn paste_into(mut app: App, i: u64, text: str) {
+    let bracketed = app.terms[i].pane.term.modes().bracketed_paste
+    let body = if bracketed { text.clone() } else { without_final_breaks(text) }
+    let out = std.bytes.Bytes.new()
+    vt.encode_paste_into(body, bracketed, mut out)
+    if out.len() > 0 {
+        app.out.push(.Send { id: app.terms[i].id, bytes: out })
+    }
+}
+
+fn without_final_breaks(text: str) -> str {
+    let end = text.len()
+    while end > 0 && (text.byte(end - 1) == 10u8 || text.byte(end - 1) == 13u8) {
+        end -= 1
+    }
+    text[0..end].clone()
+}
+
 fn line_count(text: str) -> u64 {
     text.trim_end().split("\n").len()
 }
 
 /// Whether pasting `text` would run lines as they arrive: it has a line break and the program can't tell a paste from typing.
 fn runs_at_once(t: Term, text: str) -> bool {
-    let breaks = text.trim_end().contains("\n") || text.trim_end().contains("\r")
+    let body = without_final_breaks(text)
+    let breaks = body.contains("\n") || body.contains("\r")
     breaks && !t.pane.term.modes().bracketed_paste
 }
 
