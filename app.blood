@@ -28,6 +28,7 @@ const MACRO_TIMEOUT_NS: u64 = 120_000_000_000u64
 // Line editors such as ble.sh turn a Return that arrives with other input into a new line.
 const ENTER_AFTER_NS: u64 = 100_000_000u64
 const HOLD_NS: u64 = 1_000_000_000u64
+const FLASH_NS: u64 = 400_000_000u64
 const FONT_DEFAULT: f32 = 14.0
 
 pub struct App {
@@ -94,6 +95,9 @@ pub struct App {
     /// An action that runs once its keys have been held for a second, and when.
     pub hold: str = ""
     pub hold_at: u64 = 0u64
+    /// The terminal whose copied output is lit, and when the light goes out.
+    pub flash_id: u64 = 0u64
+    pub flash_until: u64 = 0u64
     /// The window's size when it opens, from the last session.
     pub open_w: f32 = 960.0
     pub open_h: f32 = 600.0
@@ -406,6 +410,9 @@ fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if !app.hold.is_empty() {
         sh.at("hold", app.hold_at, .Tick)
     }
+    if app.flash_until > 0 {
+        sh.at("flash", app.flash_until, .Tick)
+    }
 }
 
 /// Updates the branch and the clock. Returns whether the bar changed.
@@ -701,13 +708,26 @@ fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
     let l = app.look
     let w = side_width(app)
     let side = v.style(ui.Style { bg: .Some(l.side), pad: ui.Insets.xy(6.0, 10.0) })
+    let anim = app.settings.animations
     let row = v.style(ui.Style {
         pad: ui.Insets.xy(8.0, 6.0),
         radius: 6.0,
+        animate: anim,
+        fade_enter: anim,
+        fade_exit: anim,
+        enter_dy: if anim { -8.0 } else { 0.0 },
         hover_bg: .Some(l.row_hover),
         pressed_bg: .Some(l.row_on),
     })
-    let row_on = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 6.0, bg: .Some(l.row_on) })
+    let row_on = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 6.0),
+        radius: 6.0,
+        bg: .Some(l.row_on),
+        animate: anim,
+        fade_enter: anim,
+        fade_exit: anim,
+        enter_dy: if anim { -8.0 } else { 0.0 },
+    })
     let name = label_style(mut v, l.text, 13.0, ui.FACE_MEDIUM)
     let project_name = label_style(mut v, l.quiet, 11.0, ui.FACE_SEMIBOLD)
     let quiet = label_style(mut v, l.quiet, 12.0, ui.FACE_REGULAR)
@@ -747,7 +767,7 @@ fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
                     let t = app.terms[ti]
                     let on = front == .Some(id)
                     let a = if t.ended { Activity.Ended } else { t.watch.activity }
-                    v.row_ix(ri, ui.Box { align: .Center, gap: 8.0, style: if on { row_on } else { row } }) { mut v =>
+                    v.row(term_key(id), ui.Box { align: .Center, gap: 8.0, style: if on { row_on } else { row } }) { mut v =>
                         v.on_click(.Pick(r))
                         v.text("n", "${index + 1u64}", quiet)
                         if !app.compact {
@@ -786,6 +806,14 @@ fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock
             resize_all(mut app, now)
         }
         .Tick => {
+            if app.flash_until > 0 && now >= app.flash_until {
+                app.flash_until = 0u64
+                if find(app, app.flash_id) is .Some(i) {
+                    app.terms[i].commands.clear(mut app.terms[i].pane.term)
+                    app.terms[i].pane.snap_dirty = true
+                    app.terms[i].pane.flush_snapshot()
+                }
+            }
             for i in 0..app.terms.len() {
                 app.terms[i].tick(now, mut app.out)
             }
@@ -1043,8 +1071,15 @@ fn copy(mut app: App, with_command: bool, now: u64) {
         to_front(mut app, .Copy, now)
         return
     }
+    let id = t.id
+    let lit = app.settings.mark_commands && !t.commands.highlighted(t.pane.term)
     let text = t.commands.copy_text(t.pane.term, with_command)
     if !text.is_empty() {
+        if lit {
+            app.terms[i].commands.select_in(mut app.terms[i].pane, .Last, false)
+            app.flash_id = id
+            app.flash_until = now + FLASH_NS
+        }
         app.out.push(.Copy(move text))
     }
 }
@@ -1326,8 +1361,14 @@ fn terminal_items(app: App) -> Vec<Item> {
 
 fn host_items(app: App) -> Vec<Item> {
     let items: Vec<Item> = []
-    for h in app.hosts {
-        items.push(Item { label: h.name.clone(), detail: h.origin(), value: "host:${h.target}" })
+    for pass in 0..2 {
+        for h in app.hosts {
+            let marked = h.is_marked(app.settings.marked_hosts.view_of())
+            if marked == (pass == 0) {
+                let label = if marked { "\u{2605} ${h.name}" } else { h.name.clone() }
+                items.push(Item { label, detail: h.origin(), value: "host:${h.target}" })
+            }
+        }
     }
     items
 }
