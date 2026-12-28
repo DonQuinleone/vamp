@@ -9,6 +9,10 @@ pub struct Term {
     pub title: str = ""
     pub cwd: str = ""
     pub ended: bool = false
+    pub name: str = ""
+    pub command: Option<str> = .None
+    pub watch: Watch = Watch.new(.Shell, true)
+    pub busy: bool = false
 }
 
 /// Effects that `on` asks `run` to carry out after the turn, against the processes or the window.
@@ -19,6 +23,8 @@ pub enum Out {
     Copy(str)
     Paste(u64)
     Open(str)
+    Spawn { id: u64, cwd: str, size: vt.GridSize, command: Option<str> }
+    Kill(u64)
 }
 
 pub fn Term.new(id: u64, metrics: ui.terminal.CellMetrics, font_size: f32, cwd: str, size: vt.GridSize) -> Term {
@@ -28,7 +34,7 @@ pub fn Term.new(id: u64, metrics: ui.terminal.CellMetrics, font_size: f32, cwd: 
 }
 
 /// Turns the pane's requests into state changes and `Out` effects.
-pub fn Term.apply(mut t: Term, mut actions: Vec<ui.terminal.PaneAction>, mut out: Vec<Out>) {
+pub fn Term.apply(mut t: Term, mut actions: Vec<ui.terminal.PaneAction>, now: u64, mut out: Vec<Out>) {
     let pending = std.mem.take(mut actions)
     for a in move pending {
         match move a {
@@ -43,6 +49,7 @@ pub fn Term.apply(mut t: Term, mut actions: Vec<ui.terminal.PaneAction>, mut out
             .RequestPaste => out.push(.Paste(t.id))
             .TitleChanged(title) => t.title = move title
             .CwdChanged(cwd) => t.cwd = move cwd
+            .Bell => t.watch = t.watch.step(.Bell, now / 1_000_000u64)
             _ => {}
         }
     }
@@ -51,19 +58,19 @@ pub fn Term.apply(mut t: Term, mut actions: Vec<ui.terminal.PaneAction>, mut out
 pub fn Term.input(mut t: Term, input: ui.terminal.PaneInput, now: u64, mut out: Vec<Out>) {
     let actions: Vec<ui.terminal.PaneAction> = []
     t.pane.handle_input(input, now, mut actions)
-    t.apply(mut actions, mut out)
+    t.apply(mut actions, now, mut out)
 }
 
 pub fn Term.feed(mut t: Term, bytes: [u8], now: u64, mut out: Vec<Out>) {
     let actions: Vec<ui.terminal.PaneAction> = []
     t.pane.feed(bytes, now, mut actions)
-    t.apply(mut actions, mut out)
+    t.apply(mut actions, now, mut out)
 }
 
 pub fn Term.tick(mut t: Term, now: u64, mut out: Vec<Out>) {
     let actions: Vec<ui.terminal.PaneAction> = []
     t.pane.tick(now, mut actions)
-    t.apply(mut actions, mut out)
+    t.apply(mut actions, now, mut out)
 }
 
 /// The processes behind the terminals, kept out of `App` because they must be closed by hand.
@@ -165,6 +172,15 @@ pub fn Sessions.resize(s: Sessions, id: u64, size: vt.GridSize, pixels: Option<v
     let .Some(i) = s.index(id) else { return }
     if s.live[i] is .Some(session) {
         session.resize(size, pixels) catch { _ => {} }
+    }
+}
+
+/// Ends one terminal's process.
+pub fn Sessions.kill(mut s: Sessions, id: u64) needs { pty.PtySys, std.os.Libc } {
+    let .Some(i) = s.index(id) else { return }
+    let slot = std.mem.take(mut s.live[i])
+    if move slot is .Some(session) {
+        let _ = session.kill_and_close()
     }
 }
 

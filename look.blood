@@ -1,0 +1,36 @@
+namespace vamp
+
+/// The window's own colours, from the Vamp palette, until themes drive them.
+pub struct Look {
+    pub bg: ui.Color = ui.Color.from_rgb(0x140A0Eu32, 1.0)
+    pub side: ui.Color = ui.Color.from_rgb(0x1C1015u32, 1.0)
+    pub row_hover: ui.Color = ui.Color.from_rgb(0x2A1820u32, 1.0)
+    pub row_on: ui.Color = ui.Color.from_rgb(0x3A1C26u32, 1.0)
+    pub text: ui.Color = ui.Color.from_rgb(0xF4ECE1u32, 1.0)
+    pub quiet: ui.Color = ui.Color.from_rgb(0x9A8C8Cu32, 1.0)
+    pub accent: ui.Color = ui.Color.from_rgb(0xFF3B4Fu32, 1.0)
+    pub line: ui.Color = ui.Color.from_rgb(0x2A1820u32, 1.0)
+}
+
+pub fn project_colour(i: u64) -> ui.Color {
+    let rgb = match i % COLOUR_COUNT {
+        0 => 0xE0384Fu32
+        1 => 0xE89B3Cu32
+        2 => 0x8FB15Au32
+        3 => 0x3FB5A8u32
+        4 => 0x4C8FE0u32
+        5 => 0x9C6ADEu32
+        6 => 0xE06AA3u32
+        _ => 0x8A8F9Cu32
+    }
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+pub fn activity_colour(l: Look, a: Activity) -> ui.Color {
+    match a {
+        .Waiting => l.accent
+        .Bell => ui.Color.from_rgb(0xE89B3Cu32, 1.0)
+        .Done => ui.Color.from_rgb(0x8FB15Au32, 1.0)
+        _ => l.quiet
+    }
+}
