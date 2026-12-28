@@ -83,6 +83,7 @@ pub fn parse_options(args: [str]) -> Options {
 }
 
 const SHOT_SETTLE_NS: u64 = 1_500_000_000u64
+const KEYS_AFTER_NS: u64 = 800_000_000u64
 
 pub fn run(opts: Options) -> u8 needs {
     ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio,
@@ -110,6 +111,7 @@ pub fn run(opts: Options) -> u8 needs {
     app.look = Look.from_theme(app.theme)
     let sessions = Sessions {}
     let first = true
+    let keys_pressed = false
     let started = std.sys.Clock.now()
     while r.next(mut app, shell, draw, on) {
         if opts.screenshot is .Some(path) {
@@ -131,6 +133,10 @@ pub fn run(opts: Options) -> u8 needs {
         if first && app.measured {
             first = false
             new_terminal(mut app, opts.command.clone(), std.sys.Clock.now())
+            changed = true
+        }
+        if !keys_pressed && std.sys.Clock.now() - started > KEYS_AFTER_NS {
+            keys_pressed = true
             if opts.keys is .Some(keys) {
                 for spec in keys.split(",") {
                     if parse_keys(spec, mac) is .Some(chords) {
@@ -139,8 +145,8 @@ pub fn run(opts: Options) -> u8 needs {
                         }
                     }
                 }
+                changed = true
             }
-            changed = true
         }
         if app.fill is .Some(kind) {
             app.fill = .None
@@ -639,6 +645,7 @@ fn act(mut app: App, action: str, now: u64) {
         "hosts" => open_palette(mut app, .Hosts, now)
         "new-tool" => open_palette(mut app, .Tools, now)
         "shortcuts" => open_palette(mut app, .Shortcuts, now)
+        "links" => open_palette(mut app, .Links, now)
         "rename" => {
             if front_index(app) is .Some(i) {
                 app.palette = .Some(Palette { kind: .Rename, title: "Name this terminal", query: app.terms[i].name.clone() })
@@ -1008,6 +1015,7 @@ fn refill(mut app: App) {
         .Hosts => host_items(app)
         .Tools => tool_items(app)
         .Shortcuts => action_items(app)
+        .Links => link_items(app)
         .Themes => {
             let out: Vec<Item> = []
             for name in theme_names() {
@@ -1123,6 +1131,8 @@ fn choose_at(mut app: App, k: u64, now: u64) {
         }
     } else if value.starts_with("theme:") {
         set_theme(mut app, value[6..value.len()].clone(), now)
+    } else if value.starts_with("link:") {
+        app.out.push(.Open(value[5..value.len()].clone()))
     } else if value.starts_with("act:") {
         act(mut app, value[4..value.len()].clone(), now)
     }
@@ -1163,4 +1173,44 @@ fn set_theme(mut app: App, name: str, now: u64) {
     for i in 0..app.terms.len() {
         app.terms[i].pane.set_custom_theme(app.theme.clone(), kind)
     }
+}
+
+const LINK_ROWS: u64 = 5_000u64
+
+fn openable(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")
+}
+
+/// The web and mail links in the terminal in front, newest first, each once.
+fn link_items(app: App) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let .Some(i) = front_index(app) else { return items }
+    let t = app.terms[i].pane.term
+    let lines: Vec<str> = []
+    let sb = t.scrollback_len()
+    let from = if sb > LINK_ROWS { sb - LINK_ROWS } else { 0u64 }
+    for r in from..sb {
+        lines.push(t.scrollback_row_text(r))
+    }
+    for r in 0..t.rows() {
+        lines.push(t.row_text(r))
+    }
+    let seen: Vec<str> = []
+    let k = lines.len()
+    while k > 0 {
+        k -= 1u64
+        let found: Vec<ui.terminal.DetectedLink> = []
+        ui.terminal.detect_links(lines[k], app.terms[i].cwd, mut found)
+        let n = found.len()
+        while n > 0 {
+            n -= 1u64
+            if found[n].target is .Url(url) {
+                if openable(url) && !seen.contains(url) {
+                    seen.push(url.clone())
+                    items.push(Item { label: url.clone(), value: "link:${url}" })
+                }
+            }
+        }
+    }
+    items
 }
