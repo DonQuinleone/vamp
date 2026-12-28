@@ -578,14 +578,17 @@ fn act(mut app: App, action: str, now: u64) {
         "move-down" => app.ws.move_front(1i64)
         "move-project-up" => app.ws.move_project(-1i64)
         "move-project-down" => app.ws.move_project(1i64)
-        "copy" => to_front(mut app, .Copy, now)
+        "copy" => copy(mut app, false, now)
+        "copy-with-command" => copy(mut app, true, now)
         "paste" => {
             if app.ws.front() is .Some(id) {
                 app.out.push(.Paste(id))
             }
         }
-        "previous-command" => to_front(mut app, .JumpPrompt(-1i64), now)
-        "next-command" => to_front(mut app, .JumpPrompt(1i64), now)
+        "previous-command" => pick(mut app, .Previous, false)
+        "next-command" => pick(mut app, .Next, false)
+        "extend-previous" => pick(mut app, .Previous, true)
+        "extend-next" => pick(mut app, .Next, true)
         "search" => to_front(mut app, .OpenFind, now)
         "page-up" => scroll(mut app, -1i64, true, now)
         "page-down" => scroll(mut app, 1i64, true, now)
@@ -615,6 +618,26 @@ fn act(mut app: App, action: str, now: u64) {
 fn to_front(mut app: App, input: ui.terminal.PaneInput, now: u64) {
     if front_index(app) is .Some(i) {
         app.terms[i].input(input, now, mut app.out)
+    }
+}
+
+fn pick(mut app: App, to: Move, extend: bool) {
+    if front_index(app) is .Some(i) {
+        app.terms[i].commands.select_in(mut app.terms[i].pane, to, extend)
+    }
+}
+
+/// Copies the highlighted commands, or the last one when nothing else is selected.
+fn copy(mut app: App, with_command: bool, now: u64) {
+    let .Some(i) = front_index(app) else { return }
+    let t = app.terms[i]
+    if !with_command && !t.commands.highlighted(t.pane.term) && t.pane.term.selection() is .Some(_) {
+        to_front(mut app, .Copy, now)
+        return
+    }
+    let text = t.commands.copy_text(t.pane.term, with_command)
+    if !text.is_empty() {
+        app.out.push(.Copy(move text))
     }
 }
 

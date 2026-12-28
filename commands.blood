@@ -1,0 +1,919 @@
+namespace vamp
+
+const PASTE_START: str = "\u{1b}[200~"
+const PASTE_END: str = "\u{1b}[201~"
+const KITTY_ENTER: str = "\u{1b}[13u"
+const KITTY_INTERRUPT: str = "\u{1b}[99;5u"
+/// How many prompts are compared to find the lines of a prompt above the one that is typed on.
+const COMPARED: u64 = 8
+const MAX_ABOVE: u64 = 4
+
+/// Where a command came from. `Keys` and `Nested` are found from what the user typed: `Nested`
+/// was typed while a command that the shell marked was running, for example in an SSH session.
+@derive(Copy, Eq)
+enum Origin {
+    Shell
+    Keys
+    Nested
+}
+
+/// One command as it was recorded. Its places are OSC 133 marks, named by their sequence number, so
+/// that vt keeps them right through scrollback eviction and reflow. Commands found from the keys get
+/// an `Input` mark of their own.
+struct Entry {
+    origin: Origin
+    typed: u64
+    prompt: Option<u64> = .None
+    output: Option<u64> = .None
+    end: Option<u64> = .None
+    /// The line up to where typing started. Once it reads otherwise, the command has been erased.
+    before: str = ""
+    status: Option<i32> = .None
+    started: Option<u64> = .None
+    finished: Option<u64> = .None
+}
+
+/// Where the user started typing, before Return makes it an entry.
+@derive(Copy)
+struct Typing {
+    at: vt.AbsPoint
+    evicted: u64
+    reflowed: u64
+}
+
+/// One command run in a terminal, with absolute rows that count the scrollback from its oldest line.
+@derive(Eq, Show)
+pub struct Run {
+    /// Stays the same for as long as the command is known, for `Move.To`.
+    pub key: u64
+    /// The first row of the prompt.
+    pub prompt_row: u64
+    /// Where typing began.
+    pub typed: vt.AbsPoint
+    /// The last row the command line covers.
+    pub last_row: u64
+    pub output: vt.AbsPoint
+    /// Just past the output.
+    pub end: vt.AbsPoint
+    pub text: str
+    /// Known only when the shell reports it.
+    pub status: Option<i32>
+    /// The `now` given when the command started and finished, when known.
+    pub started: Option<u64>
+    pub finished: Option<u64>
+}
+
+/// One past the last row of the output.
+pub fn Run.end_row(c: Run) -> u64 {
+    if c.end.col > 0 { c.end.abs_row + 1 } else { c.end.abs_row }
+}
+
+pub fn Run.output_lines(c: Run) -> u64 {
+    let to = c.end_row()
+    if to > c.output.abs_row { to - c.output.abs_row } else { 0 }
+}
+
+/// How to move the highlight between commands.
+@derive(Copy, Eq, Show)
+pub enum Move {
+    Previous
+    Next
+    First
+    Last
+    /// The command with this `key`.
+    To(u64)
+}
+
+/// The commands of one terminal. A shell that marks its prompts (OSC 133) makes them exact; for any
+/// other shell, such as one on a remote host, they come from where the user started typing and from
+/// comparing prompts. Call `update` after output and `note_input` with what the user sends.
+pub struct Commands {
+    entries: Vec<Entry> = []
+    /// What the shell has reported about the prompt on screen.
+    next_prompt: Option<u64> = .None
+    next_typed: Option<u64> = .None
+    /// The newest mark already looked at.
+    seen: u64 = 0
+    /// Whether a command that the shell marked is running.
+    running: bool = false
+    marked: bool = false
+    typing: Option<Typing> = .None
+    pasting: bool = false
+    busy: bool = false
+    /// The highlighted commands, by key, and the selection that shows them.
+    anchor: Option<u64> = .None
+    focus: Option<u64> = .None
+    shown: Option<vt.Selection> = .None
+    shown_evicted: u64 = 0
+}
+
+/// Reads what the shell has marked since the last call. Pushes `Busy` when a command starts or finishes.
+pub fn Commands.update(mut c: Commands, term: vt.Terminal, now: u64, mut events: Vec<Event>) {
+    let marks = term.primary.marks
+    let fresh: Vec<(u64, vt.PromptMark)> = []
+    for i in 0..marks.len() {
+        let seq = marks.sequence_at(i) ?? 0
+        if seq > c.seen {
+            if marks.get(i) is .Some(m) {
+                fresh.push((seq, m))
+            }
+        }
+    }
+    fresh.sort_by { (a: (u64, vt.PromptMark), b: (u64, vt.PromptMark)) -> std.Ordering => a.0.cmp(b.0) }
+    for (seq, m) in fresh {
+        c.seen = seq
+        if !c.recorded(seq) {
+            c.reported(term, seq, m.phase, now)
+        }
+    }
+    c.track_busy(term, now, mut events)
+}
+
+/// Whether a mark is one of those that `submit` adds for typed commands.
+fn Commands.recorded(c: Commands, seq: u64) -> bool {
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        if c.entries[i].typed == seq {
+            return c.entries[i].origin != .Shell
+        }
+    }
+    false
+}
+
+fn Commands.reported(mut c: Commands, term: vt.Terminal, seq: u64, phase: vt.PromptPhase, now: u64) {
+    match phase {
+        .Prompt => {
+            // A shell on another host has started its own prompt, or this one did not say that the command had ended.
+            if c.running {
+                c.end_command(seq, .None, now)
+            }
+            c.marked = true
+            c.next_prompt = .Some(seq)
+            c.next_typed = .None
+        }
+        .Input => {
+            if !c.running {
+                c.next_typed = .Some(seq)
+                c.typing = .None
+            }
+        }
+        .Output { exit_code } => {
+            if c.running {
+                c.end_command(seq, exit_code, now)
+                return
+            }
+            // Some shells leave out where typing starts, but the keys show it.
+            if c.next_typed is .None {
+                let n = c.entries.len()
+                if n > 0 && c.entries[n - 1].origin == .Keys {
+                    c.next_typed = .Some(c.entries[n - 1].typed)
+                    c.entries.truncate(n - 1)
+                }
+            }
+            let .Some(typed) = c.next_typed else { return }
+            let before = match mark_at(term, typed) {
+                .Some(at) => line_before(term.primary, at)
+                .None => ""
+            }
+            c.forget_erased(term)
+            let e = Entry { origin: .Shell, typed, prompt: c.next_prompt, output: .Some(seq), before, started: .Some(now) }
+            // A command without output: vt keeps one mark where the end replaced the start.
+            if exit_code is .Some(_) {
+                e.end = .Some(seq)
+                e.status = exit_code
+                e.finished = .Some(now)
+            } else {
+                c.running = true
+            }
+            c.entries.push(move e)
+            c.next_prompt = .None
+            c.next_typed = .None
+            c.typing = .None
+            c.marked = true
+        }
+    }
+}
+
+fn Commands.end_command(mut c: Commands, seq: u64, status: Option<i32>, now: u64) {
+    c.running = false
+    c.typing = .None
+    let n = c.entries.len()
+    if n > 0 && c.entries[n - 1].end is .None {
+        c.entries[n - 1].end = .Some(seq)
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if c.entries[i].origin == .Shell {
+            if c.entries[i].end is .None {
+                c.entries[i].end = .Some(seq)
+            }
+            c.entries[i].status = status
+            c.entries[i].finished = .Some(now)
+            return
+        }
+    }
+}
+
+/// Call with bytes the user typed or pasted, before they are sent.
+pub fn Commands.note_input(mut c: Commands, mut term: vt.Terminal, bytes: [u8], now: u64, mut events: Vec<Event>) {
+    c.read_keys(mut term, bytes, now)
+    c.track_busy(term, now, mut events)
+}
+
+fn Commands.read_keys(mut c: Commands, mut term: vt.Terminal, bytes: [u8], now: u64) {
+    // At a prompt the shell has marked, it also reports what is typed.
+    if !c.running {
+        if c.next_typed is .Some(seq) {
+            if mark_at(term, seq) is .Some(_) {
+                return
+            }
+        }
+    }
+    if term.is_alt_screen() {
+        c.typing = .None
+        return
+    }
+    if c.typing is .Some(_) && c.typed_elsewhere(term) {
+        c.typing = .None
+    }
+    let i = 0u64
+    while i < bytes.len() {
+        if has_at(bytes, i, PASTE_START) {
+            c.pasting = true
+            i += PASTE_START.len()
+            continue
+        }
+        if has_at(bytes, i, PASTE_END) {
+            c.pasting = false
+            i += PASTE_END.len()
+            continue
+        }
+        let kitty_enter = has_at(bytes, i, KITTY_ENTER)
+        if !c.pasting && (kitty_enter || bytes[i] == 13u8) {
+            c.submit(mut term, now)
+            i += if kitty_enter { KITTY_ENTER.len() } else { 1 }
+            continue
+        }
+        if bytes[i] == 3u8 || has_at(bytes, i, KITTY_INTERRUPT) {
+            c.typing = .None
+            i += if bytes[i] == 3u8 { 1 } else { KITTY_INTERRUPT.len() }
+            continue
+        }
+        if c.typing is .None {
+            let at = cursor_at(term.primary)
+            c.typing = .Some(Typing { at, evicted: term.primary.evicted_rows, reflowed: term.primary.reflow_gen })
+        }
+        i += 1
+    }
+}
+
+fn has_at(bytes: [u8], at: u64, s: str) -> bool {
+    if at + s.len() > bytes.len() {
+        return false
+    }
+    for k in 0..s.len() {
+        if bytes[at + k] != s.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+fn Commands.typing_at(c: Commands, s: vt.Screen) -> Option<vt.AbsPoint> {
+    let .Some(t) = c.typing else { return .None }
+    if t.reflowed != s.reflow_gen || s.evicted_rows < t.evicted {
+        return .None
+    }
+    let gone = s.evicted_rows - t.evicted
+    if t.at.abs_row < gone {
+        return .None
+    }
+    .Some(vt.AbsPoint.new(t.at.abs_row - gone, t.at.col))
+}
+
+/// Whether the typing so far answered a program that reads single keys, such as one that asks "y/n",
+/// and the shell has since shown a new prompt.
+fn Commands.typed_elsewhere(c: Commands, term: vt.Terminal) -> bool {
+    let s = term.primary
+    let .Some(at) = c.typing_at(s) else { return false }
+    let .Some(last) = c.newest(term) else { return false }
+    let cursor = cursor_at(s)
+    if first_row(s, cursor.abs_row) <= at.abs_row {
+        return false
+    }
+    let prompt = c.entries[last].before.clone()
+    let before = line_before(s, at)
+    let current = line_before(s, cursor)
+    if prompt.is_empty() || blank(current) || last_char(current) != last_char(prompt) {
+        return false
+    }
+    blank(before) || last_char(before) != last_char(prompt)
+}
+
+fn Commands.submit(mut c: Commands, mut term: vt.Terminal, now: u64) {
+    let .Some(t) = c.typing else { return }
+    let cursor = cursor_at(term.primary)
+    // The shell moved the line, for example when the screen was cleared.
+    let at = match c.typing_at(term.primary) {
+        .Some(p) => if blank(text(term.primary, p, cursor)) { vt.AbsPoint.new(first_row(term.primary, cursor.abs_row), t.at.col) } else { p }
+        .None => vt.AbsPoint.new(first_row(term.primary, cursor.abs_row), t.at.col)
+    }
+    c.typing = .None
+    c.forget_erased(term)
+    let row_id = term.primary.row_meta(at.abs_row).row_id()
+    term.primary.marks.record(vt.PromptMark { row_id, abs_row: at.abs_row, col: at.col, phase: .Input })
+    let .Some(seq) = input_mark_seq(term, at) else { return }
+    let before = line_before(term.primary, at)
+    c.entries.push(Entry { origin: if c.running { .Nested } else { .Keys }, typed: seq, before, started: .Some(now) })
+}
+
+fn input_mark_seq(term: vt.Terminal, at: vt.AbsPoint) -> Option<u64> {
+    let marks = term.primary.marks
+    let i = marks.len()
+    while i > 0 {
+        i -= 1
+        if marks.get(i) is .Some(m) {
+            if m.abs_row == at.abs_row && m.col == at.col && m.phase is .Input {
+                return marks.sequence_at(i)
+            }
+        }
+    }
+    .None
+}
+
+fn Commands.erased(c: Commands, s: vt.Screen, e: u64, at: vt.AbsPoint) -> bool {
+    line_before(s, at) != c.entries[e].before
+}
+
+/// Drops the entries whose marks have gone with the scrollback, and those whose line now reads otherwise.
+fn Commands.forget_erased(mut c: Commands, term: vt.Terminal) {
+    let s = term.primary
+    let sb = s.scrollback_len()
+    let found = mark_index(term)
+    let keep: Vec<bool> = Vec.filled(c.entries.len(), true)
+    let sure = false
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        match found.lookup(c.entries[i].typed) {
+            .None => keep[i] = false
+            .Some(at) => {
+                // Nothing above the screen can be erased, and the rest was looked at before.
+                if !sure && c.erased(s, i, at) {
+                    keep[i] = false
+                } else {
+                    sure = sure || at.abs_row < sb
+                }
+            }
+        }
+    }
+    let kept: Vec<Entry> = []
+    let k = 0u64
+    for e in move std.mem.take(mut c.entries) {
+        if keep[k] {
+            kept.push(move e)
+        }
+        k += 1
+    }
+    c.entries = move kept
+}
+
+/// The newest entry that is a command, even if it has been erased.
+fn Commands.newest(c: Commands, term: vt.Terminal) -> Option<u64> {
+    let s = term.primary
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        let real = match mark_at(term, c.entries[i].typed) {
+            .Some(at) => if c.erased(s, i, at) { ends_like_prompt(c.entries[i].before) } else { c.shows(s, i, at) }
+            .None => ends_like_prompt(c.entries[i].before)
+        }
+        if real {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether an entry is still on screen and is a command. A password prompt echoes nothing, so it never
+/// splits the output of the command that asked for it. This is decided when read because a slow link
+/// may echo after Return is pressed.
+fn Commands.shows(c: Commands, s: vt.Screen, e: u64, at: vt.AbsPoint) -> bool {
+    echoed(s, at) && (c.entries[e].origin != .Nested || ends_like_prompt(line_before(s, at)))
+}
+
+/// Whether the last command has yet to return to its prompt.
+pub fn Commands.busy(c: Commands, term: vt.Terminal) -> bool {
+    if c.marked && !c.running {
+        return false
+    }
+    let n = c.entries.len()
+    // Inside an SSH session, the prompt there shows whether it is waiting.
+    if c.running && n > 0 && c.entries[n - 1].origin == .Shell {
+        return true
+    }
+    let .Some(last) = c.newest(term) else { return false }
+    if term.is_alt_screen() {
+        return true
+    }
+    let s = term.primary
+    let prompt = c.entries[last].before.clone()
+    let cursor = cursor_at(s)
+    let current = line_before(s, cursor)
+    let on_its_line = match mark_at(term, c.entries[last].typed) {
+        .Some(at) => !c.erased(s, last, at) && first_row(s, cursor.abs_row) == first_row(s, at.abs_row)
+        .None => false
+    }
+    on_its_line || blank(current) || prompt.is_empty() || last_char(prompt) != last_char(current)
+}
+
+fn Commands.track_busy(mut c: Commands, term: vt.Terminal, now: u64, mut events: Vec<Event>) {
+    // Typing at a prompt is not a command at work.
+    let at_prompt = match c.typing_at(term.primary) {
+        .Some(at) => ends_like_prompt(line_before(term.primary, at))
+        .None => false
+    }
+    let busy = c.busy(term) && !at_prompt
+    if busy == c.busy {
+        return
+    }
+    c.busy = busy
+    if !busy {
+        let n = c.entries.len()
+        if n > 0 && c.entries[n - 1].finished is .None {
+            c.entries[n - 1].finished = .Some(now)
+        }
+    }
+    events.push(.Busy(busy))
+}
+
+/// Where an entry is now.
+@derive(Copy)
+struct Spot {
+    entry: u64
+    typed: vt.AbsPoint
+    row: u64
+    last_row: u64
+    output: vt.AbsPoint
+}
+
+fn Commands.places(c: Commands, term: vt.Terminal) -> Vec<Spot> {
+    let s = term.primary
+    let found = mark_index(term)
+    let sb = s.scrollback_len()
+    let limit = std.u64.MAX
+    if !c.running {
+        if found_at(found, c.next_prompt) is .Some(p) {
+            limit = p.abs_row
+        }
+    }
+    let result: Vec<Spot> = []
+    let sure = false
+    // The newest first: whatever they cover, for example after the screen was cleared, is gone.
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = c.entries[i]
+        let .Some(at) = found.lookup(e.typed) else { continue }
+        if at.abs_row >= limit || (!sure && c.erased(s, i, at)) {
+            continue
+        }
+        sure = sure || at.abs_row < sb
+        if !c.shows(s, i, at) {
+            continue
+        }
+        limit = at.abs_row
+        let last = last_row(s, at.abs_row)
+        let p = Spot { entry: i, typed: at, row: first_row(s, at.abs_row), last_row: last, output: vt.AbsPoint.new(last + 1, 0) }
+        if found_at(found, e.prompt) is .Some(prompt) {
+            if prompt.abs_row < p.row {
+                p.row = prompt.abs_row
+            }
+        }
+        // The output mark can give way to the end when a command prints nothing.
+        let output: Option<vt.AbsPoint> = match found_at(found, e.output) {
+            .Some(o) => .Some(o)
+            .None => if e.output is .Some(_) { found_at(found, e.end) } else { .None }
+        }
+        if output is .Some(o) {
+            if before(at, o) {
+                p.output = o
+                p.last_row = if o.col == 0 && o.abs_row > 0 { o.abs_row - 1 } else { o.abs_row }
+            }
+        }
+        result.push(p)
+    }
+    result.reverse()
+    let above = c.rows_above(s, result.view_of())
+    if above > 0 {
+        let sign = last_char(line_before(s, result[result.len() - 1].typed))
+        for k in 0..result.len() {
+            let prompt = line_before(s, result[k].typed)
+            if c.entries[result[k].entry].origin == .Shell || prompt.is_empty() || last_char(prompt) != sign {
+                continue
+            }
+            let floor = if k > 0 { result[k - 1].last_row + 1 } else { 0 }
+            for _ in 0..above {
+                if result[k].row <= floor {
+                    break
+                }
+                result[k].row = std.num.max(floor, first_row(s, result[k].row - 1))
+            }
+        }
+    }
+    result
+}
+
+/// How many lines the prompt has above the one that is typed on. Nothing marks them, so they are the
+/// lines that start with the same word above every prompt. vt gives no style for a row in the
+/// scrollback, so the word has to agree above three prompts at least.
+fn Commands.rows_above(c: Commands, s: vt.Screen, places: [Spot]) -> u64 {
+    if places.is_empty() {
+        return 0
+    }
+    let sign_line = line_before(s, places[places.len() - 1].typed)
+    if blank(sign_line) {
+        return 0
+    }
+    let sign = last_char(sign_line)
+    let rows: Vec<u64> = []
+    let cursor = cursor_at(s)
+    let now = line_before(s, cursor)
+    if !blank(now) && last_char(now) == sign {
+        rows.push(first_row(s, cursor.abs_row))
+    }
+    let i = places.len()
+    while i > 0 && rows.len() < COMPARED {
+        i -= 1
+        let prompt = line_before(s, places[i].typed)
+        if c.entries[places[i].entry].origin == .Shell || prompt.is_empty() || last_char(prompt) != sign {
+            break
+        }
+        let row = first_row(s, places[i].typed.abs_row)
+        if rows.is_empty() || rows[rows.len() - 1] != row {
+            rows.push(row)
+        }
+    }
+    if rows.len() < 3 {
+        return 0
+    }
+    let above = 0u64
+    while above < MAX_ABOVE {
+        let word = ""
+        for k in 0..rows.len() {
+            if rows[k] == 0 {
+                return above
+            }
+            rows[k] = first_row(s, rows[k] - 1)
+            let line = text(s, vt.AbsPoint.new(rows[k], 0), vt.AbsPoint.new(rows[k], s.cols - 1)).trim()
+            if line.is_empty() {
+                return above
+            }
+            let first = first_word(line)
+            if k == 0 {
+                word = first
+            } else if first != word {
+                return above
+            }
+        }
+        above += 1
+    }
+    above
+}
+
+/// Just past the output of the place at `i`.
+fn Commands.end_of(c: Commands, term: vt.Terminal, places: [Spot], i: u64) -> vt.AbsPoint {
+    let s = term.primary
+    let p = places[i]
+    let e = c.entries[p.entry]
+    let result: Option<vt.AbsPoint> = if i + 1 < places.len() { .Some(vt.AbsPoint.new(places[i + 1].row, 0)) } else { .None }
+    if e.end is .Some(seq) {
+        if mark_at(term, seq) is .Some(marked) {
+            let earlier = match result {
+                .Some(r) => before(marked, r)
+                .None => true
+            }
+            if earlier {
+                return marked
+            }
+        }
+    }
+    if result is .Some(r) {
+        return r
+    }
+    let cursor = cursor_at(s)
+    // Leave out the next prompt, but keep the cursor's row when the command is still running and part way through a line.
+    let row = first_row(s, cursor.abs_row)
+    if e.origin != .Shell && row > p.typed.abs_row {
+        let prompt = line_before(s, p.typed)
+        let current = line_before(s, cursor)
+        if !prompt.is_empty() && !current.is_empty() && last_char(prompt) == last_char(current) {
+            let first = row
+            for _ in 0..c.rows_above(s, places) {
+                if first <= p.last_row + 1 {
+                    break
+                }
+                first = first_row(s, first - 1)
+            }
+            return vt.AbsPoint.new(first, 0)
+        }
+        if blank(current) {
+            return vt.AbsPoint.new(row, 0)
+        }
+    }
+    vt.AbsPoint.new(cursor.abs_row + 1, 0)
+}
+
+/// The commands, oldest first.
+pub fn Commands.list(c: Commands, term: vt.Terminal) -> Vec<Run> {
+    let s = term.primary
+    let places = c.places(term)
+    let out: Vec<Run> = []
+    for i in 0..places.len() {
+        let p = places[i]
+        let e = c.entries[p.entry]
+        let line = text(s, p.typed, vt.AbsPoint.new(p.last_row, s.cols - 1))
+        out.push(Run {
+            key: e.typed,
+            prompt_row: p.row,
+            typed: p.typed,
+            last_row: p.last_row,
+            output: p.output,
+            end: c.end_of(term, places.view_of(), i),
+            text: line.trim(),
+            status: e.status,
+            started: e.started,
+            finished: e.finished,
+        })
+    }
+    out
+}
+
+/// The commands for a list to pick from, the newest first when asked.
+pub fn Commands.listed(c: Commands, term: vt.Terminal, newest_first: bool) -> Vec<Run> {
+    let all = c.list(term)
+    if newest_first {
+        all.reverse()
+    }
+    all
+}
+
+/// What a command printed, and its prompt and command line first when asked.
+pub fn output_of(term: vt.Terminal, cmd: Run, with_command: bool) -> str {
+    let s = term.primary
+    let from = if with_command { vt.AbsPoint.new(cmd.prompt_row, 0) } else { cmd.output }
+    if !before(from, cmd.end) {
+        return ""
+    }
+    let to = if cmd.end.col > 0 { vt.AbsPoint.new(cmd.end.abs_row, cmd.end.col - 1) } else { vt.AbsPoint.new(cmd.end.abs_row - 1, s.cols - 1) }
+    let out = text(s, from, to)
+    while out.ends_with("\n") {
+        out = out[0..out.len() - 1].clone()
+    }
+    out
+}
+
+/// The highlighted commands, oldest first, as indexes into `list`.
+fn Commands.picked(c: Commands, term: vt.Terminal, all: [Run]) -> Option<(u64, u64)> {
+    if !c.showing(term) {
+        return .None
+    }
+    let .Some(a) = index_of(all, c.anchor) else { return .None }
+    let .Some(f) = index_of(all, c.focus) else { return .None }
+    .Some((a, f))
+}
+
+/// Whether the selection is still the one that shows the highlight, and not one the user has made since.
+fn Commands.showing(c: Commands, term: vt.Terminal) -> bool {
+    let .Some(shown) = c.shown else { return false }
+    let moved = vt.selection_evict_before(shown, vt.wrap_sub_u64(term.primary.evicted_rows, c.shown_evicted))
+    moved is .Some(_) && term.selection() == moved
+}
+
+fn index_of(all: [Run], key: Option<u64>) -> Option<u64> {
+    let .Some(k) = key else { return .None }
+    for i in 0..all.len() {
+        if all[i].key == k {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Moves the highlight, or with `extend` moves one end of it, and selects what it covers in `term`.
+/// Returns the command now in focus, or `.None` once the highlight has gone past the last one.
+pub fn Commands.select(mut c: Commands, mut term: vt.Terminal, to: Move, extend: bool) -> Option<Run> {
+    let all = c.list(term)
+    let n = all.len()
+    let picked = c.picked(term, all.view_of())
+    if n == 0 {
+        c.clear(mut term)
+        return .None
+    }
+    let focus: Option<u64> = match picked {
+        .Some((_, f)) => .Some(f)
+        .None => .None
+    }
+    let next: Option<u64> = match to {
+        .Previous => match focus {
+            .Some(f) => .Some(if f > 0 { f - 1 } else { 0 })
+            .None => .Some(n - 1)
+        }
+        .Next => match focus {
+            .Some(f) => if f + 1 < n { .Some(f + 1) } else if extend { .Some(f) } else { .None }
+            .None => .None
+        }
+        .First => .Some(0)
+        .Last => .Some(n - 1)
+        .To(key) => index_of(all.view_of(), .Some(key))
+    }
+    let .Some(f) = next else {
+        c.clear(mut term)
+        return .None
+    }
+    let anchor = match picked {
+        .Some((a, _)) => if extend { a } else { f }
+        .None => f
+    }
+    c.anchor = .Some(all[anchor].key)
+    c.focus = .Some(all[f].key)
+    let lo = all[std.num.min(anchor, f)]
+    let hi = all[std.num.max(anchor, f)]
+    let last = std.num.max(hi.end_row(), hi.last_row + 1) - 1
+    let sel = vt.Selection { anchor: vt.AbsPoint.new(lo.prompt_row, 0), focus: vt.AbsPoint.new(last, term.primary.cols - 1), kind: .Line }
+    term.set_selection(sel)
+    c.shown = .Some(sel)
+    c.shown_evicted = term.primary.evicted_rows
+    .Some(all[f].clone())
+}
+
+/// Takes the highlight away.
+pub fn Commands.clear(mut c: Commands, mut term: vt.Terminal) {
+    if c.showing(term) {
+        term.clear_selection()
+    }
+    c.anchor = .None
+    c.focus = .None
+    c.shown = .None
+}
+
+/// Whether commands are highlighted now.
+pub fn Commands.highlighted(c: Commands, term: vt.Terminal) -> bool {
+    let all = c.list(term)
+    c.picked(term, all.view_of()) is .Some(_)
+}
+
+/// What to copy: the output of the highlighted command, or of the last one when none is. Several
+/// commands always come with their command lines, so that their outputs can be told apart.
+pub fn Commands.copy_text(c: Commands, term: vt.Terminal, with_command: bool) -> str {
+    let all = c.list(term)
+    if all.is_empty() {
+        return ""
+    }
+    let (lo, hi) = match c.picked(term, all.view_of()) {
+        .Some((a, f)) => (std.num.min(a, f), std.num.max(a, f))
+        .None => (all.len() - 1, all.len() - 1)
+    }
+    if lo == hi {
+        return output_of(term, all[lo], with_command)
+    }
+    let parts: Vec<str> = []
+    for i in lo..=hi {
+        parts.push(output_of(term, all[i], true))
+    }
+    std.text.join(parts, "\n")
+}
+
+/// Moves the highlight in a pane, scrolls the command in focus into view and shows the change.
+pub fn Commands.select_in(mut c: Commands, mut pane: ui.terminal.PaneState, to: Move, extend: bool) {
+    match c.select(mut pane.term, to, extend) {
+        .Some(cmd) => reveal(mut pane.term, cmd)
+        .None => pane.term.scroll(.Bottom)
+    }
+    // PaneState has no call to set a selection, so this asks it to read the terminal's again.
+    pane.snap_dirty = true
+    pane.flush_snapshot()
+}
+
+/// Scrolls so that all of a command shows, or at least its first rows.
+fn reveal(mut term: vt.Terminal, cmd: Run) {
+    let s = term.primary
+    let sb = s.scrollback_len()
+    let top = sb - std.num.min(s.scroll_offset, sb)
+    let end = std.num.max(cmd.end_row(), cmd.last_row + 1)
+    if cmd.prompt_row >= top && end <= top + s.rows {
+        return
+    }
+    let want = if end - cmd.prompt_row <= s.rows && end > s.rows { end - s.rows } else { cmd.prompt_row }
+    let offset = if want >= sb { 0 } else { sb - want }
+    term.scroll(.Delta(offset.to_i64() - s.scroll_offset.to_i64()))
+}
+
+fn found_at(found: Map<u64, vt.AbsPoint>, seq: Option<u64>) -> Option<vt.AbsPoint> {
+    let .Some(q) = seq else { return .None }
+    found.lookup(q)
+}
+
+fn mark_index(term: vt.Terminal) -> Map<u64, vt.AbsPoint> {
+    let marks = term.primary.marks
+    let found = Map.new<u64, vt.AbsPoint>()
+    for i in 0..marks.len() {
+        if marks.get(i) is .Some(m) {
+            found.insert(marks.sequence_at(i) ?? 0, vt.AbsPoint.new(m.abs_row, m.col))
+        }
+    }
+    found
+}
+
+/// Where the mark with sequence number `seq` is now. Recent marks are near the end.
+fn mark_at(term: vt.Terminal, seq: u64) -> Option<vt.AbsPoint> {
+    let marks = term.primary.marks
+    let i = marks.len()
+    while i > 0 {
+        i -= 1
+        if marks.sequence_at(i) == .Some(seq) {
+            if marks.get(i) is .Some(m) {
+                return .Some(vt.AbsPoint.new(m.abs_row, m.col))
+            }
+        }
+    }
+    .None
+}
+
+fn cursor_at(s: vt.Screen) -> vt.AbsPoint {
+    vt.AbsPoint.new(s.live_abs_row(s.cursor.row), s.cursor.col)
+}
+
+fn before(a: vt.AbsPoint, b: vt.AbsPoint) -> bool {
+    if a.abs_row != b.abs_row { a.abs_row < b.abs_row } else { a.col < b.col }
+}
+
+/// The text from one cell to another, both included, with wrapped rows joined.
+fn text(s: vt.Screen, from: vt.AbsPoint, to: vt.AbsPoint) -> str {
+    if before(to, from) {
+        return ""
+    }
+    vt.selection_extract_text(s, vt.Selection { anchor: from, focus: to, kind: .Char })
+}
+
+/// The first row of the line that `row` is part of, which may wrap over several rows.
+fn first_row(s: vt.Screen, row: u64) -> u64 {
+    let r = row
+    while r > 0 && s.row_meta(r - 1).is_wrapped() {
+        r -= 1
+    }
+    r
+}
+
+fn last_row(s: vt.Screen, row: u64) -> u64 {
+    let r = row
+    while r + 1 < s.pages.total_rows && s.row_meta(r).is_wrapped() {
+        r += 1
+    }
+    r
+}
+
+/// The line up to a cell.
+fn line_before(s: vt.Screen, at: vt.AbsPoint) -> str {
+    let first = first_row(s, at.abs_row)
+    if at.col > 0 {
+        return text(s, vt.AbsPoint.new(first, 0), vt.AbsPoint.new(at.abs_row, at.col - 1))
+    }
+    if at.abs_row == first {
+        return ""
+    }
+    text(s, vt.AbsPoint.new(first, 0), vt.AbsPoint.new(at.abs_row - 1, s.cols - 1))
+}
+
+fn echoed(s: vt.Screen, at: vt.AbsPoint) -> bool {
+    !blank(text(s, at, vt.AbsPoint.new(last_row(s, at.abs_row), s.cols - 1)))
+}
+
+fn blank(s: str) -> bool {
+    s.trim().is_empty()
+}
+
+fn last_char(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() {
+        return ""
+    }
+    t[t.floor_char_boundary(t.len() - 1)..t.len()].clone()
+}
+
+fn first_word(line: str) -> str {
+    line.split(" ")[0].clone()
+}
+
+/// Tells a prompt from a question such as "Continue? [y/N]".
+fn ends_like_prompt(line: str) -> bool {
+    let t = line.trim()
+    for sign in ["$", "#", "%", ">", "❯", "➜", "»", "λ"] {
+        if t.ends_with(sign) {
+            return true
+        }
+    }
+    false
+}

@@ -1,0 +1,457 @@
+namespace vamp
+
+const ROOT: str = "root@web.example.com:~# "
+const TWO_LINES: str = "\u{1b}[35mada \u{1b}[34m~\r\n\u{1b}[0m$ "
+
+/// A terminal with its commands, fed as a shell would be, one tick of the clock per write.
+struct Rig {
+    t: vt.Terminal
+    c: Commands = Commands {}
+    now: u64 = 0
+    events: Vec<Event> = []
+}
+
+fn rig(rows: u64, cols: u64) -> Rig {
+    Rig { t: vt.Terminal.new(rows, cols) }
+}
+
+fn Rig.feed(mut r: Rig, s: str) {
+    r.now += 1
+    r.t.feed_str(s)
+    r.c.update(r.t, r.now, mut r.events)
+}
+
+fn Rig.keys(mut r: Rig, s: str) {
+    let bytes = std.bytes.of_str(s)
+    r.c.note_input(mut r.t, bytes.view_of(), r.now, mut r.events)
+}
+
+/// A remote shell with no integration: it echoes keys and prints a prompt.
+fn Rig.echo(mut r: Rig, s: str) {
+    for i in 0..s.len() {
+        let key = s[i..i + 1].clone()
+        r.keys(key)
+        r.feed(key)
+    }
+}
+
+fn Rig.enter(mut r: Rig, output: str, prompt: str) {
+    r.keys("\r")
+    r.feed("\r\n")
+    r.feed(output)
+    r.feed(prompt)
+}
+
+/// A command at a prompt that the shell marks.
+fn Rig.run(mut r: Rig, keys: str, output: str, prompt: str, status: i32) {
+    r.echo(keys)
+    r.keys("\r")
+    r.feed("\r\n\u{1b}]133;C\u{7}")
+    r.feed(output)
+    r.feed("\u{1b}]133;D;${status}\u{7}")
+    r.feed(prompt)
+}
+
+fn Rig.out(r: Rig, i: u64, with_command: bool) -> str {
+    let all = r.c.list(r.t)
+    if i >= all.len() { "<none>" } else { output_of(r.t, all[i], with_command) }
+}
+
+fn Rig.texts(r: Rig) -> Vec<str> {
+    let out: Vec<str> = []
+    for cmd in r.c.list(r.t) {
+        out.push(cmd.text.clone())
+    }
+    out
+}
+
+fn Rig.busy(r: Rig) -> bool {
+    r.c.busy(r.t)
+}
+
+fn marked(prompt: str) -> str {
+    "\u{1b}]133;A\u{7}${prompt}\u{1b}]133;B\u{7}"
+}
+
+fn session(mut r: Rig) {
+    r.feed(ROOT)
+    r.echo("uptime")
+    r.enter("up 3 days\r\n", ROOT)
+    r.echo("journalctl -n 3")
+    r.enter("one\r\ntwo\r\n\r\nthree\r\n", ROOT)
+    r.echo("true")
+    r.enter("", ROOT)
+}
+
+test "commands typed at a shell without marks are found from the keys" {
+    let r = rig(24, 80)
+    session(mut r)
+    let all = r.c.list(r.t)
+    assert r.texts() == ["uptime", "journalctl -n 3", "true"]
+    assert all[1].prompt_row == 2
+    assert all[1].status is .None
+    assert r.out(0, false) == "up 3 days"
+    assert r.out(1, false) == "one\ntwo\n\nthree"
+    assert r.out(1, true) == "${ROOT.trim()} journalctl -n 3\none\ntwo\n\nthree"
+    assert r.out(2, false) == ""
+}
+
+test "empty lines are not commands" {
+    let r = rig(24, 80)
+    session(mut r)
+    r.enter("", ROOT)
+    r.enter("", ROOT)
+    assert r.c.list(r.t).len() == 3
+}
+
+test "commands survive wrapping and reflow" {
+    let r = rig(6, 20)
+    r.feed(ROOT)
+    r.echo("echo a-long-argument-that-wraps")
+    r.enter("this output line is longer than twenty columns\r\n", ROOT)
+    r.echo("date")
+    r.enter("today\r\n", ROOT)
+    for cols in [20u64, 60u64, 11u64, 80u64] {
+        r.t.resize(6, cols)
+        assert r.texts() == ["echo a-long-argument-that-wraps", "date"]
+        assert r.out(0, false) == "this output line is longer than twenty columns"
+        assert r.out(1, false) == "today"
+    }
+}
+
+test "output that has gone into the scrollback can still be copied" {
+    let r = rig(5, 80)
+    r.feed(ROOT)
+    r.echo("seq 300")
+    let lines = ""
+    for i in 1..=300u64 {
+        lines.push("${i}\r\n")
+    }
+    r.enter(lines, ROOT)
+    r.echo("id")
+    r.enter("uid=0(root)\r\n", ROOT)
+    let out = r.out(0, false)
+    assert out.starts_with("1\n2\n3\n")
+    assert out.ends_with("299\n300")
+    assert r.out(1, false) == "uid=0(root)"
+}
+
+test "a password typed without echo does not split the output" {
+    let r = rig(24, 80)
+    r.feed("$ ")
+    r.echo("sudo id")
+    r.keys("\r")
+    r.feed("\r\nPassword: ")
+    r.keys("hunter2")
+    r.keys("\r")
+    r.feed("\r\nuid=0(root)\r\n$ ")
+    assert r.texts() == ["sudo id"]
+    assert r.out(0, false) == "Password:\nuid=0(root)"
+}
+
+test "keys pressed in a full-screen program are not commands" {
+    let r = rig(24, 80)
+    r.feed("$ ")
+    r.echo("vim")
+    r.keys("\r")
+    r.feed("\r\n\u{1b}[?1049h")
+    r.echo("ihello")
+    r.keys("\r")
+    r.feed("\u{1b}[?1049l$ ")
+    r.echo("ls")
+    r.enter("file\r\n", "$ ")
+    assert r.texts() == ["vim", "ls"]
+    assert r.out(1, false) == "file"
+}
+
+test "a slow echo still marks the command" {
+    let r = rig(24, 80)
+    r.feed("$ ")
+    r.keys("hostname")
+    r.keys("\r")
+    r.feed("hostname\r\nweb01\r\n$ ")
+    assert r.texts() == ["hostname"]
+    assert r.out(0, false) == "web01"
+}
+
+test "a running command keeps its last line and is busy until its prompt" {
+    let r = rig(24, 80)
+    r.feed("$ ")
+    r.echo("curl example.com")
+    r.keys("\r")
+    r.feed("\r\nstarting\r\n 42% done")
+    assert r.out(0, false) == "starting\n 42% done"
+    assert r.busy()
+    r.feed("\r100% done\r\n$ ")
+    assert !r.busy()
+}
+
+test "pasted lines are one command and Ctrl-C forgets a line" {
+    let r = rig(24, 80)
+    r.feed("$ ")
+    r.keys("\u{1b}[200~echo a\recho b\u{1b}[201~")
+    r.feed("echo a; echo b")
+    r.keys("\r")
+    r.feed("\r\na\r\nb\r\n$ ")
+    assert r.out(0, false) == "a\nb"
+    r.echo("rm -rf")
+    r.keys("\u{3}")
+    r.feed("^C\r\n$ ")
+    r.echo("ls")
+    r.enter("file\r\n", "$ ")
+    assert r.texts() == ["echo a; echo b", "ls"]
+}
+
+test "an answer to a question is part of the output" {
+    let r = rig(24, 80)
+    r.feed("$ ")
+    r.echo("upgrade")
+    r.keys("\r")
+    r.feed("\r\nContinue? [y/N] ")
+    r.echo("y")
+    r.feed("\r\ndone\r\n$ ")
+    r.echo("ls")
+    r.enter("file\r\n", "$ ")
+    assert r.texts() == ["upgrade", "ls"]
+    assert r.out(0, false) == "Continue? [y/N] y\ndone"
+    assert r.out(1, false) == "file"
+}
+
+test "a prompt of two lines is found once three prompts agree" {
+    let r = rig(40, 80)
+    r.feed("Last login: today\r\n")
+    r.feed(TWO_LINES)
+    r.echo("ls")
+    r.enter("a\r\nb\r\n", TWO_LINES)
+    r.echo("cd /etc")
+    r.enter("", TWO_LINES)
+    assert r.out(0, false) == "a\nb"
+    assert r.out(0, true) == "ada ~\n$ ls\na\nb"
+    assert r.out(1, true) == "ada ~\n$ cd /etc"
+}
+
+test "output that only looks like a prompt stays output" {
+    let r = rig(40, 80)
+    r.feed("$ ")
+    for i in 0..4u64 {
+        r.echo("make")
+        r.enter("Building\r\n${i} files\r\n", "$ ")
+    }
+    assert r.out(3, false) == "Building\n3 files"
+}
+
+test "a shell's marks are exact and carry the status" {
+    let r = rig(24, 80)
+    let prompt = marked(TWO_LINES)
+    r.feed("Last login: today\r\n${prompt}")
+    r.run("ls", "a\r\nb\r\n", prompt, 0)
+    r.run("cd /etc", "", prompt, 0)
+    // No new line at the end, and a last line that ends like the prompt.
+    r.run("printf x", "one\r\ncost in $", prompt, 3)
+    let all = r.c.list(r.t)
+    assert r.texts() == ["ls", "cd /etc", "printf x"]
+    assert r.out(0, false) == "a\nb"
+    assert r.out(0, true) == "ada ~\n$ ls\na\nb"
+    assert r.out(1, false) == ""
+    assert r.out(1, true) == "ada ~\n$ cd /etc"
+    assert r.out(2, false) == "one\ncost in $"
+    assert all[0].prompt_row == 1
+    assert all[0].end_row() == all[1].prompt_row
+    assert all[0].output_lines() == 2
+    assert all[0].status == .Some(0i32)
+    assert all[2].status == .Some(3i32)
+    assert !r.busy()
+    r.t.resize(24, 6)
+    assert r.out(2, false) == "one\ncost in $"
+}
+
+test "a marked command is busy while it runs, and an answer is part of its output" {
+    let r = rig(24, 80)
+    r.feed(marked("$ "))
+    r.echo("make")
+    r.keys("\r")
+    r.feed("\r\n\u{1b}]133;C\u{7}50% ")
+    assert r.busy()
+    assert r.out(0, false) == "50%"
+    r.feed("\r\nContinue? [y/N] ")
+    r.echo("y")
+    r.keys("\r")
+    r.feed("\r\ndone\r\n\u{1b}]133;D;0\u{7}${marked("$ ")}")
+    assert !r.busy()
+    assert r.texts() == ["make"]
+    assert r.out(0, false) == "50%\nContinue? [y/N] y\ndone"
+}
+
+test "commands inside an SSH session are found between the shell's marks" {
+    let r = rig(24, 80)
+    r.feed(marked("$ "))
+    r.echo("ssh web1.example.com")
+    r.keys("\r")
+    r.feed("\r\n\u{1b}]133;C\u{7}Welcome\r\nroot@web1:~# ")
+    r.echo("uptime")
+    assert r.busy()
+    r.enter("up 3 days\r\n", "root@web1:~# ")
+    assert !r.busy()
+    assert r.out(1, false) == "up 3 days"
+    r.echo("exit")
+    r.keys("\r")
+    r.feed("\r\nlogout\r\n\u{1b}]133;D;0\u{7}${marked("$ ")}")
+    r.run("ls", "file\r\n", marked("$ "), 0)
+    assert r.texts() == ["ssh web1.example.com", "uptime", "exit", "ls"]
+    assert r.out(0, false) == "Welcome"
+    assert r.out(2, false) == "logout"
+    assert r.out(3, false) == "file"
+}
+
+test "commands the screen was cleared of are forgotten" {
+    let r = rig(24, 80)
+    r.feed(marked("$ "))
+    r.run("ls", "a\r\nb\r\n", marked("$ "), 0)
+    r.run("clear", "\u{1b}[H\u{1b}[2J\u{1b}[3J", marked("$ "), 0)
+    r.run("id", "uid=0\r\n", marked("$ "), 0)
+    assert r.texts() == ["id"]
+    assert r.out(0, true) == "$ id\nuid=0"
+}
+
+test "busy goes up when a command starts and down when it finishes, with its times" {
+    let r = rig(24, 80)
+    r.feed(marked("$ "))
+    r.echo("sleep 9")
+    assert r.events.is_empty()
+    r.keys("\r")
+    r.feed("\r\n\u{1b}]133;C\u{7}")
+    let started = r.now
+    assert r.events == [Event.Busy(true)]
+    r.feed("\u{1b}]133;D;0\u{7}")
+    r.feed(marked("$ "))
+    assert r.events == [Event.Busy(true), Event.Busy(false)]
+    let all = r.c.list(r.t)
+    assert all[0].started == .Some(started)
+    assert all[0].finished == .Some(started + 1)
+
+    let k = rig(24, 80)
+    k.feed("$ ")
+    k.echo("make")
+    assert k.events.is_empty()
+    k.keys("\r")
+    assert k.events == [Event.Busy(true)]
+    k.feed("\r\nbuilt\r\n")
+    k.feed("$ ")
+    assert k.events == [Event.Busy(true), Event.Busy(false)]
+    assert k.c.list(k.t)[0].finished == .Some(k.now)
+}
+
+fn picked_rows(t: vt.Terminal) -> Option<(u64, u64)> {
+    let .Some(sel) = t.selection() else { return .None }
+    let (a, f) = sel.ordered()
+    .Some((a.abs_row, f.abs_row))
+}
+
+test "the highlight moves between commands, extends, and copies what it covers" {
+    let r = rig(24, 80)
+    session(mut r)
+    // Rows: 0 uptime, 1 its output, 2 journalctl, 3..6 its output, 7 true, 8 the prompt.
+    assert r.c.copy_text(r.t, false) == ""
+    let got = r.c.select(mut r.t, .Previous, false)
+    assert got is .Some(cmd) && cmd.text == "true"
+    assert picked_rows(r.t) == .Some((7u64, 7u64))
+    let _ = r.c.select(mut r.t, .Previous, false)
+    assert picked_rows(r.t) == .Some((2u64, 6u64))
+    assert r.c.copy_text(r.t, false) == "one\ntwo\n\nthree"
+    assert r.c.copy_text(r.t, true) == "${ROOT.trim()} journalctl -n 3\none\ntwo\n\nthree"
+    let _ = r.c.select(mut r.t, .Previous, true)
+    assert picked_rows(r.t) == .Some((0u64, 6u64))
+    assert r.c.copy_text(r.t, false) == "${ROOT.trim()} uptime\nup 3 days\n${ROOT.trim()} journalctl -n 3\none\ntwo\n\nthree"
+    // Already at the first: it stays.
+    let _ = r.c.select(mut r.t, .Previous, true)
+    assert picked_rows(r.t) == .Some((0u64, 6u64))
+    let _ = r.c.select(mut r.t, .Next, false)
+    assert picked_rows(r.t) == .Some((2u64, 6u64))
+    let _ = r.c.select(mut r.t, .Last, false)
+    assert picked_rows(r.t) == .Some((7u64, 7u64))
+    let _ = r.c.select(mut r.t, .First, true)
+    assert picked_rows(r.t) == .Some((0u64, 7u64))
+    let first = r.c.list(r.t)[0].key
+    let _ = r.c.select(mut r.t, .To(first), false)
+    assert picked_rows(r.t) == .Some((0u64, 1u64))
+    assert r.c.highlighted(r.t)
+    // Past the last one the highlight goes, and copying takes the last command again.
+    let _ = r.c.select(mut r.t, .Last, false)
+    assert r.c.select(mut r.t, .Next, false) is .None
+    assert r.t.selection() is .None
+    assert !r.c.highlighted(r.t)
+    assert r.c.copy_text(r.t, true) == "${ROOT.trim()} true"
+}
+
+test "a selection made elsewhere takes the highlight away" {
+    let r = rig(24, 80)
+    session(mut r)
+    let _ = r.c.select(mut r.t, .First, false)
+    assert r.c.highlighted(r.t)
+    r.t.set_selection(vt.Selection { anchor: vt.AbsPoint.new(3, 0), focus: vt.AbsPoint.new(3, 2), kind: .Char })
+    assert !r.c.highlighted(r.t)
+    assert r.c.copy_text(r.t, false) == ""
+    let got = r.c.select(mut r.t, .Previous, false)
+    assert got is .Some(cmd) && cmd.text == "true"
+}
+
+test "the list for picking from is the newest first when asked" {
+    let r = rig(24, 80)
+    session(mut r)
+    let oldest: Vec<str> = []
+    for cmd in r.c.listed(r.t, false) {
+        oldest.push(cmd.text.clone())
+    }
+    let newest: Vec<str> = []
+    for cmd in r.c.listed(r.t, true) {
+        newest.push("${cmd.text} ${cmd.output_lines()}")
+    }
+    assert oldest == ["uptime", "journalctl -n 3", "true"]
+    assert newest == ["true 0", "journalctl -n 3 4", "uptime 1"]
+}
+
+test "a pane shows the highlight as a selection of whole lines and scrolls to it" {
+    let pane = ui.terminal.PaneState.new(5, 40, .Dark)
+    let c = Commands {}
+    let events: Vec<Event> = []
+    let actions: Vec<ui.terminal.PaneAction> = []
+    let prompt = marked("$ ")
+    pane.feed(std.bytes.of_str(prompt).view_of(), 1, mut actions)
+    pane.feed(std.bytes.of_str("ls\r\n\u{1b}]133;C\u{7}a\r\nb\r\n\u{1b}]133;D;0\u{7}${prompt}").view_of(), 2, mut actions)
+    let lines = ""
+    for i in 0..10u64 {
+        lines.push("${i}\r\n")
+    }
+    pane.feed(std.bytes.of_str("seq 10\r\n\u{1b}]133;C\u{7}${lines}\u{1b}]133;D;0\u{7}${prompt}").view_of(), 3, mut actions)
+    c.update(pane.term, 3, mut events)
+    assert pane.term.viewport_offset() == 0
+    c.select_in(mut pane, .First, false)
+    let .Some(sel) = pane.selection else {
+        assert false
+        return
+    }
+    assert sel.kind == .Line
+    assert sel.anchor.abs_row == 0 && sel.focus.abs_row == 2
+    assert pane.term.viewport_offset() == pane.term.scrollback_len()
+    c.select_in(mut pane, .Next, false)
+    c.select_in(mut pane, .Next, false)
+    assert pane.selection is .None
+    assert pane.term.viewport_offset() == 0
+}
+
+test "a terminal notes the keys it sends and tells its watch when a command is busy" {
+    let size = vt.GridSize { rows: 10, cols: 40 }
+    let t = Term.new(1, ui.terminal.CellMetrics.default_mono(), 14.0, "/", size, ui.terminal.Theme.dark())
+    let out: Vec<Out> = []
+    t.feed(std.bytes.of_str("$ ").view_of(), 1_000_000, mut out)
+    t.input(.Commit { text: "make", composed: false }, 2_000_000, mut out)
+    t.feed(std.bytes.of_str("make").view_of(), 3_000_000, mut out)
+    assert !t.watch.busy
+    t.input(.Key(vt.KeyEvent { key: .Enter }), 4_000_000, mut out)
+    assert t.watch.busy && t.watch.busy_since == 4
+    t.feed(std.bytes.of_str("\r\nbuilt\r\n$ ").view_of(), 5_000_000, mut out)
+    assert !t.watch.busy
+    let all = t.commands.list(t.pane.term)
+    assert all.len() == 1 && all[0].text == "make"
+    assert output_of(t.pane.term, all[0], false) == "built"
+}
