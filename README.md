@@ -80,7 +80,7 @@ If you'd rather work from a prefix key, set `"keymap": "tmux"` to add tmux's Ctr
 
 ## Settings
 
-Settings live in `~/.config/vamp/settings.json`, or under `$XDG_CONFIG_HOME` if you set it. Cmd+, opens the file, and Vamp picks up changes within a second of you saving it. A value Vamp can't use keeps its default, and the status bar says why.
+Settings live in `~/.config/vamp/settings.json`, or under `$XDG_CONFIG_HOME` if you set it. Cmd+, opens the settings window, with pages for general behaviour, appearance, shortcuts (press Change, then the new keys), hosts, macros and AI tools. Each change there is written to the file straight away, keeping everything else in it, and its Open settings.json button opens the file for anything the window doesn't cover. Vamp picks up changes to the file within a second of you saving it. A shortcut can open one page, such as `"F2": "settings:keyboard"`. A value Vamp can't use keeps its default, and the status bar says why.
 
 ```json
 {

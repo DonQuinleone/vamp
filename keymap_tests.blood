@@ -73,3 +73,14 @@ test "labels follow the platform" {
     let l = parse_chord("Mod+Shift+T", false) ?? Chord { key: .Escape }
     assert chord_label(l, false) == "Ctrl+Alt+Shift+T"
 }
+
+test "a chord written for the settings reads back as the same chord" {
+    for mac in [true, false] {
+        let k = Keymap.builtin("tmux", mac)
+        for b in k.bindings {
+            assert parse_keys(keys_spec(b.keys.view_of()), mac) == .Some(b.keys.clone())
+        }
+    }
+    assert chord_spec(key_press('k', ui.Mods { cmd: true, shift: true })) == "Cmd+Shift+K"
+    assert chord_spec(key_press('+', ui.Mods { ctrl: true })) == "Ctrl++"
+}
