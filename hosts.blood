@@ -1,7 +1,7 @@
 namespace vamp.hosts
 
 /// A host to connect to. `target` is what follows `ssh`; `ssh_args` splits it into arguments.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Host {
     pub name: str
     pub target: str
@@ -27,7 +27,7 @@ pub enum Source {
 }
 
 /// What came of reading one source: its hosts, or why there are none.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Report {
     pub label: str
     pub hosts: Vec<Host> = []
@@ -78,6 +78,28 @@ pub fn Source.from_json(v: std.json.Value) -> Option<Source> {
         }
         _ => .None
     }
+}
+
+/// The entry of the `hosts` setting that `from_json` reads back as `s`.
+pub fn Source.to_json(s: Source) -> std.json.Value {
+    let o = std.json.object()
+    let (from, path) = match s {
+        .SshConfig => ("ssh-config", "")
+        .KnownHosts => ("known-hosts", "")
+        .Ansible(p) => ("ansible", p.clone())
+        .Terraform(p) => ("terraform", p.clone())
+        .Tailscale => ("tailscale", "")
+        .NetBird => ("netbird", "")
+        .Coder => ("coder", "")
+        .Command { name, command } => {
+            o.push("name", .Str { value: name.clone() })
+            o.push("command", .Str { value: command.clone() })
+            ("command", "")
+        }
+    }
+    o.push("from", .Str { value: from })
+    if !path.is_empty() { o.push("path", .Str { value: path }) }
+    o.finish()
 }
 
 /// What the source is called in the settings and in lists of hosts.

@@ -1,0 +1,46 @@
+namespace vamp
+
+priv fn view_pt(m: ui.terminal.CellMetrics, rows: u64, cols: u64) -> ui.terminal.PaneInput {
+    .Resize { width_pt: m.pad_x * 2.0 + m.cell_w * cols.to_f32() + 0.5, height_pt: m.pad_y * 2.0 + m.cell_h * rows.to_f32() + 0.5 }
+}
+
+priv fn screen_text(term: vt.Terminal) -> str {
+    let s = ""
+    for i in 0..term.scrollback_len() {
+        s = std.text.concat(s, std.text.concat(term.scrollback_row_text(i), "\n"))
+    }
+    for i in 0..term.size().rows {
+        s = std.text.concat(s, std.text.concat(term.row_text(i), "\n"))
+    }
+    s
+}
+
+test "a long line rewraps when its terminal narrows and rejoins when it widens" {
+    let m = ui.terminal.CellMetrics.default_mono()
+    let t = Term.new(1, m, 14.0, "/", vt.GridSize { rows: 4, cols: 40 }, ui.terminal.Theme.dark())
+    let out: Vec<Out> = []
+    t.feed(std.bytes.of_str("$ echo\r\nabcdefghijklmnopqrstuvwxyz0123\r\nx\r\ny\r\nz\r\n$ ").view_of(), 1_000_000, mut out)
+    t.input(view_pt(m, 4, 20), 2_000_000, mut out)
+    t.tick(200_000_000, mut out)
+    assert screen_text(t.pane.term) == "$ echo\nabcdefghijklmnopqrst\nuvwxyz0123\nx\ny\nz\n$\n"
+    t.input(view_pt(m, 4, 40), 300_000_000, mut out)
+    t.tick(500_000_000, mut out)
+    assert screen_text(t.pane.term) == "$ echo\nabcdefghijklmnopqrstuvwxyz0123\nx\ny\nz\n$\n"
+}
+
+test "a terminal out of sight that is waiting to resize asks for a tick" {
+    let m = ui.terminal.CellMetrics.default_mono()
+    let size = vt.GridSize { rows: 4, cols: 40 }
+    let terms: Vec<Term> = [
+        Term.new(1, m, 14.0, "/", size, ui.terminal.Theme.dark()),
+        Term.new(2, m, 14.0, "/", size, ui.terminal.Theme.dark()),
+    ]
+    let out: Vec<Out> = []
+    terms[0].input(.Focus(true), 1_000_000, mut out)
+    terms[1].input(.Focus(false), 1_000_000, mut out)
+    terms[1].input(view_pt(m, 4, 20), 2_000_000, mut out)
+    let at = next_tick(terms.view_of(), 2_000_000) ?? 0
+    assert at > 2_000_000 && at <= 52_000_000
+    terms[1].tick(at, mut out)
+    assert terms[1].pane.term.size().cols == 20
+}
