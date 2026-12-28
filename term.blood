@@ -13,6 +13,7 @@ pub struct Term {
     pub command: Option<str> = .None
     pub watch: Watch = Watch.new(.Shell, true)
     pub busy: bool = false
+    pub commands: Commands = Commands {}
 }
 
 /// Effects that `on` asks `run` to carry out after the turn, against the processes or the window.
@@ -62,6 +63,15 @@ pub fn Term.apply(mut t: Term, mut actions: Vec<ui.terminal.PaneAction>, now: u6
 pub fn Term.input(mut t: Term, input: ui.terminal.PaneInput, now: u64, mut out: Vec<Out>) {
     let actions: Vec<ui.terminal.PaneAction> = []
     t.pane.handle_input(input, now, mut actions)
+    if input is .Key(_) || input is .Commit { .. } || input is .Paste(_) {
+        let events: Vec<Event> = []
+        for a in actions {
+            if a is .SendBytes(bytes) {
+                t.commands.note_input(mut t.pane.term, bytes.view_of(), now, mut events)
+            }
+        }
+        t.watch_all(events, now)
+    }
     t.apply(mut actions, now, mut out)
 }
 
@@ -69,6 +79,15 @@ pub fn Term.feed(mut t: Term, bytes: [u8], now: u64, mut out: Vec<Out>) {
     let actions: Vec<ui.terminal.PaneAction> = []
     t.pane.feed(bytes, now, mut actions)
     t.apply(mut actions, now, mut out)
+    let events: Vec<Event> = []
+    t.commands.update(t.pane.term, now, mut events)
+    t.watch_all(events, now)
+}
+
+fn Term.watch_all(mut t: Term, events: [Event], now: u64) {
+    for e in events {
+        t.watch = t.watch.step(e, now / 1_000_000u64)
+    }
 }
 
 pub fn Term.tick(mut t: Term, now: u64, mut out: Vec<Out>) {

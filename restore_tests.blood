@@ -12,7 +12,7 @@ fn term(id: u64, cwd: str, name: str, command: Option<str>, kind: Kind) -> Term 
 }
 
 /// Two projects: "Site" with terminals 7, 9 and 12 (9 and 12 split), "Notes" with terminal 20.
-fn session() -> (Workspace, Vec<Term>, Vec<Layout>) {
+priv fn session() -> (Workspace, Vec<Term>, Vec<Layout>) {
     let w = Workspace.with_home("/home/u")
     w.new_project("Site", "/srv/example.com")
     w.add(7u64)
