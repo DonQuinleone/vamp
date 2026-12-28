@@ -14,7 +14,7 @@ Vamp keeps your shells in projects, remembers every command you ran, and puts yo
 
 ## Features
 
-- **Projects.** Group terminals into projects in the sidebar, each with its own colour and folder. Move them, collapse them, and jump to any of them by number.
+- **Projects.** Group terminals into projects in the sidebar, each with its own colour and folder. Drag a terminal or project to move it, right-click one for its menu, collapse projects, and jump to any of them by number.
 - **Splits.** Split a terminal side by side or one above the other, move between splits with the arrow keys, resize them and zoom one to fill the window. The split you're typing in is framed in its project's colour.
 - **Command tracking.** Jump back through the commands you ran, highlight one or several, and copy their output with or without the command line. It reads the marks modern shells send and falls back to watching what you type, so it works over SSH and in shells that send nothing.
 - **Find anything.** Cmd+K finds terminals, hosts, AI tools, macros and every action. Cmd+J lists the commands in a terminal and Cmd+L the links in it.
@@ -84,13 +84,22 @@ Settings live in `~/.config/vamp/settings.json`, or under `$XDG_CONFIG_HOME` if 
   "macros": [
     { "name": "Bank password", "command": "pass show bank", "then": "secret" }
   ],
+  "statusParts": [
+    "terminal", "branch", "folder", "host", "result", "space",
+    { "name": "Battery", "command": "pmset -g batt | grep -o '[0-9]*%'", "every": 60 },
+    "hints", "time"
+  ],
   "keys": {
     "terminal": { "F5": "macro:Bank password", "Mod+P": "search" }
   }
 }
 ```
 
-`opens` chooses what comes back at start-up: `home` for one terminal, `projects` for the projects alone, `terminals` for projects with their terminals and splits, or `chosen` for the `startProjects` you list. A macro's `then` is `copy`, `secret`, `type`, `here` to run the command in this terminal, or `open` to run it in a new one.
+`theme` is `system`, `dark` or `light`. With `system`, Vamp follows the operating system's appearance, switching between `darkTheme` and `lightTheme` within a few seconds of the change. It asks macOS with `defaults` and GNOME with `gsettings`, and assumes dark where neither answers.
+
+`opens` chooses what comes back at start-up: `home` for one terminal, `projects` for the projects alone, `terminals` for projects with their terminals and splits, and what each showed, as plain text above the new prompt (up to 5,000 rows of scrollback, kept in `~/.local/share/vamp/history`, or under `$XDG_DATA_HOME`, readable only by you and deleted when a terminal closes or `opens` changes), or `chosen` for the `startProjects` you list. A macro's `then` is `copy`, `secret`, `type`, `here` to run the command in this terminal, or `open` to run it in a new one.
+
+`statusParts` sets what the status bar shows, in order: `terminal`, `branch`, `folder`, `host` (the SSH host of a terminal opened with Connect), `result` (a red ✗ and the exit status of the last command that failed, when your shell marks its prompts), `time`, `hints` and `space`, a gap that pushes what follows to the right. An object with a `command` runs it with your shell in the terminal's folder every `every` seconds (30 by default) and shows the first line it prints, or nothing if it fails. A command that takes more than two seconds is stopped, and the bar waits for it meanwhile.
 
 ## Development
 

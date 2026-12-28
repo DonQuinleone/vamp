@@ -6,6 +6,10 @@ pub enum Msg {
     PaletteChoose(u64)
     PaletteClose
     Pick(Row)
+    Drag { row: Row, gap: u64, kind: ui.DragKind, moved: bool }
+    RowMenu(Row)
+    MenuPick(u32)
+    MenuClose
     PtyReady(u64)
     HostsReady
     Resized(ui.WindowInfo)
@@ -18,15 +22,23 @@ const SIDE_MIN: f32 = 140.0
 const SIDE_MAX: f32 = 480.0
 const SIDE_COMPACT: f32 = 52.0
 const STATUS_H: f32 = 26.0
+const ROW_H: f32 = 24.0
+// The gap above each row, where the line shows while a row is dragged.
+const DROP_H: f32 = 2.0
+const SIDE_PAD_Y: f32 = 10.0
+const DRAG_SLOP: f32 = 4.0
 const CLOCK_EVERY_NS: u64 = 15_000_000_000u64
 const MESSAGE_NS: u64 = 3_000_000_000u64
 const SETTINGS_EVERY_NS: u64 = 1_000_000_000u64
 const SAVE_EVERY_NS: u64 = 1_000_000_000u64
+const APPEARANCE_EVERY_NS: u64 = 3_000_000_000u64
 const SECRET_NS: u64 = 45_000_000_000u64
+const PART_TIMEOUT_NS: u64 = 2_000_000_000u64
 const MACRO_TIMEOUT_NS: u64 = 120_000_000_000u64
 // Line editors such as ble.sh turn a Return that arrives with other input into a new line.
 const ENTER_AFTER_NS: u64 = 100_000_000u64
 const HOLD_NS: u64 = 1_000_000_000u64
+const FLASH_NS: u64 = 400_000_000u64
 const FONT_DEFAULT: f32 = 14.0
 
 pub struct App {
@@ -38,6 +50,8 @@ pub struct App {
     pub home: str = "/"
     pub next_id: u64 = 1u64
     pub out: Vec<Out> = []
+    /// When `on` last ran, so `shell` can schedule the terminals' timers.
+    pub now: u64 = 0u64
     pub metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
     pub font_size: f32 = FONT_DEFAULT
     pub measured: bool = false
@@ -71,6 +85,7 @@ pub struct App {
     pub branch_dir: str = ""
     pub clock: str = ""
     pub clock_next: u64 = 0u64
+    pub part_runs: Vec<PartRun> = []
     /// A short note such as "3 lines copied", shown in the status bar until `message_until`.
     pub message: str = ""
     pub message_until: u64 = 0u64
@@ -80,10 +95,13 @@ pub struct App {
     pub settings_checked: u64 = 0u64
     /// The theme picked in the theme menu, for `run` to write to the settings file.
     pub chosen_theme: str = ""
+    pub system_dark: bool = true
+    pub appearance_checked: u64 = 0u64
     pub saved_json: str = ""
     pub saved_checked: u64 = 0u64
     pub restore_file: str = ""
     pub restore_readable: bool = true
+    pub keeper: Keeper = Keeper {}
     /// The secret a macro last copied, so it can be cleared from the clipboard.
     pub secret: str = ""
     pub secret_until: u64 = 0u64
@@ -94,11 +112,18 @@ pub struct App {
     /// An action that runs once its keys have been held for a second, and when.
     pub hold: str = ""
     pub hold_at: u64 = 0u64
+    /// The terminal whose copied output is lit, and when the light goes out.
+    pub flash_id: u64 = 0u64
+    pub flash_until: u64 = 0u64
     /// The window's size when it opens, from the last session.
     pub open_w: f32 = 960.0
     pub open_h: f32 = 600.0
     pub glass_on: bool = false
     pub open_settings: bool = false
+    /// The row being dragged and the row boundary it would land at.
+    pub drag: Option<(Row, u64)> = .None
+    /// The row whose right-click menu is open.
+    pub menu: Option<Row> = .None
 }
 
 fn term_key(id: u64) -> str { "term-${id}" }
@@ -161,6 +186,8 @@ pub fn run(opts: Options) -> u8 needs {
         app.theme = t.clone()
         app.theme_name = "Vamp Dark"
     }
+    app.system_dark = system_dark(mac)
+    app.appearance_checked = std.sys.Clock.now()
     app.settings_file = settings_path()
     app.settings_stamp = modified(app.settings_file)
     apply_settings(mut app, load_settings(app.settings_file), std.sys.Clock.now())
@@ -202,6 +229,10 @@ pub fn run(opts: Options) -> u8 needs {
                 changed = true
             }
             keep_saved(mut app, false)
+            keep_history(mut app, false)
+            if watch_appearance(mut app) {
+                changed = true
+            }
         }
         if !keys_pressed && std.sys.Clock.now() - started > KEYS_AFTER_NS {
             keys_pressed = true
@@ -217,6 +248,9 @@ pub fn run(opts: Options) -> u8 needs {
             }
         }
         if refresh_status(mut app) {
+            changed = true
+        }
+        if run_parts(mut app) {
             changed = true
         }
         if app.fill is .Some(kind) {
@@ -238,6 +272,7 @@ pub fn run(opts: Options) -> u8 needs {
     }
     if app.measured {
         keep_saved(mut app, true)
+        keep_history(mut app, true)
     }
     if !app.secret.is_empty() {
         let _ = r.with_window(ui.app.MAIN) { mut sh => clear_secret(mut app, mut sh) }
@@ -389,13 +424,14 @@ fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         sh.fd(fd, .HostsReady)
         sh.at("hosts-${fd}", until, .HostsReady)
     }
-    if front_index(app) is .Some(i) {
-        if app.terms[i].pane.next_animation_deadline_ns() is .Some(at) {
-            sh.at("tick", at, .Tick)
-        }
+    if next_tick(app.terms.view_of(), app.now) is .Some(at) {
+        sh.at("tick", at, .Tick)
     }
     if app.status_bar && app.clock_next > 0 {
         sh.at("clock", app.clock_next, .Tick)
+    }
+    if app.status_bar && next_due(app.settings.status_parts.view_of(), app.part_runs.view_of()) > 0 {
+        sh.at("parts", next_due(app.settings.status_parts.view_of(), app.part_runs.view_of()), .Tick)
     }
     if app.message_until > 0 {
         sh.at("message", app.message_until, .Tick)
@@ -408,6 +444,9 @@ fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     }
     if !app.hold.is_empty() {
         sh.at("hold", app.hold_at, .Tick)
+    }
+    if app.flash_until > 0 {
+        sh.at("flash", app.flash_until, .Tick)
     }
 }
 
@@ -454,6 +493,49 @@ fn refresh_status(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
     changed
 }
 
+/// Runs the command parts that are due, in the folder of the terminal in front, with the user's shell.
+/// Waits for them, but for no longer than `PART_TIMEOUT_NS`. Returns whether the bar changed.
+fn run_parts(mut app: App) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !app.status_bar { return false }
+    let cwd = match front_index(app) {
+        .Some(i) => app.terms[i].cwd.clone()
+        .None => app.home.clone()
+    }
+    let now = std.sys.Clock.now()
+    let due = due_commands(app.settings.status_parts.view_of(), cwd, app.part_runs.view_of(), now)
+    if due.is_empty() { return false }
+    let batch: Vec<std.sys.Command> = []
+    for command in due {
+        let c = std.sys.command(std.sys.Env.var("SHELL") ?? "/bin/sh")
+        c.args.push("-lc")
+        c.args.push(command.clone())
+        c.cwd = cwd.clone()
+        c.timeout_ns = PART_TIMEOUT_NS
+        batch.push(c)
+    }
+    let outs = std.sys.run_capture_batch(batch, 4u64) catch { _ => [] }
+    let changed = false
+    let after = std.sys.Clock.now()
+    for i in 0..due.len() {
+        let text = match outs.get_view(i) {
+            .Some(o) => first_line(std.text.from_utf8_lossy(o.stdout.view_of()), o.status is .Code { code: 0u8 } && !o.timed_out)
+            .None => ""
+        }
+        let every = 30u64
+        for p in app.settings.status_parts {
+            if p.command == due[i] { every = std.num.max(p.every, 1u64) }
+        }
+        let before = app.part_runs.len()
+        let old = ""
+        for r in app.part_runs {
+            if r.command == due[i] { old = r.text.clone() }
+        }
+        record_run(mut app.part_runs, due[i].clone(), cwd.clone(), text.clone(), after + every * 1_000_000_000u64)
+        if text != old || app.part_runs.len() != before { changed = true }
+    }
+    changed
+}
+
 fn draw(_id: ui.app.Main, app: App, mut v: ui.View<Msg>) {
     let l = app.look
     let root = v.style(ui.Style { bg: .Some(l.bg) })
@@ -485,6 +567,9 @@ fn draw(_id: ui.app.Main, app: App, mut v: ui.View<Msg>) {
     if app.palette is .Some(p) {
         draw_palette(app, p, mut v)
     }
+    if app.menu is .Some(r) {
+        draw_row_menu(app, r, mut v)
+    }
     }
 }
 
@@ -493,27 +578,41 @@ fn draw_status(app: App, mut v: ui.View<Msg>) {
     let bar = v.style(ui.Style { bg: .Some(l.side), pad: ui.Insets.xy(12.0, 0.0) })
     let text = label_style(mut v, l.text, 12.0, ui.FACE_MEDIUM)
     let quiet = label_style(mut v, l.quiet, 12.0, ui.FACE_REGULAR)
+    let bad = label_style(mut v, project_colour(0), 12.0, ui.FACE_MEDIUM)
+    let facts = status_facts(app)
     v.row("status", ui.Box { w: .Fill, h: .Fixed(STATUS_H), align: .Center, gap: 14.0, style: bar }) { mut v =>
-        if app.ws.project() is .Some(p) {
-            let dot = v.style(ui.Style { bg: .Some(project_colour(p.colour)), radius: 3.0 })
-            v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot })
-            let term = match front_index(app) {
-                .Some(i) => app.terms[i].label(app.home)
-                .None => ""
+        let at = 0u64
+        for piece in status_pieces(app.settings.status_parts.view_of(), facts, app.part_runs.view_of()) {
+            at += 1u64
+            match piece {
+                .Space => v.spacer("space-${at}", .Fill, .Fixed(0.0))
+                .Text { id, text: shown, tone } => {
+                    if id == "terminal" && app.ws.project() is .Some(p) {
+                        let dot = v.style(ui.Style { bg: .Some(project_colour(p.colour)), radius: 3.0 })
+                        v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot })
+                    }
+                    v.text("${id}-${at}", shown, match tone { .Plain => text, .Quiet => quiet, .Bad => bad })
+                }
             }
-            v.text("where", "${p.name}  ›  ${term}", text)
         }
-        if !app.branch.is_empty() {
-            v.text("branch", "⎇ ${app.branch}", quiet)
-        }
-        v.spacer("space", .Fill, .Fixed(0.0))
-        if !app.message.is_empty() {
-            v.text("message", app.message, text)
-        } else {
-            v.text("keys", hints(app), quiet)
-        }
-        v.text("clock", app.clock, quiet)
     }
+}
+
+fn status_facts(app: App) -> Facts {
+    let facts = Facts {
+        project: match app.ws.project() { .Some(p) => p.name.clone(), .None => "" },
+        branch: app.branch.clone(),
+        time: app.clock.clone(),
+        hints: hints(app),
+        message: app.message.clone(),
+    }
+    if front_index(app) is .Some(i) {
+        facts.terminal = app.terms[i].label(app.home)
+        facts.folder = folder_text(app.terms[i].cwd, app.home)
+        facts.host = app.terms[i].host.clone()
+        facts.result = app.terms[i].commands.last_status()
+    }
+    facts
 }
 
 fn hints(app: App) -> str {
@@ -646,28 +745,52 @@ pub fn Term.label(t: Term, home: str) -> str {
 fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
     let l = app.look
     let w = side_width(app)
-    let side = v.style(ui.Style { bg: .Some(l.side), pad: ui.Insets.xy(6.0, 10.0) })
+    let side = v.style(ui.Style { bg: .Some(l.side), pad: ui.Insets.xy(6.0, SIDE_PAD_Y) })
+    let anim = app.settings.animations
     let row = v.style(ui.Style {
-        pad: ui.Insets.xy(8.0, 6.0),
+        pad: ui.Insets.xy(8.0, 0.0),
         radius: 6.0,
+        animate: anim,
+        fade_enter: anim,
+        fade_exit: anim,
+        enter_dy: if anim { -8.0 } else { 0.0 },
         hover_bg: .Some(l.row_hover),
         pressed_bg: .Some(l.row_on),
     })
-    let row_on = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 6.0, bg: .Some(l.row_on) })
+    let row_on = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 0.0),
+        radius: 6.0,
+        bg: .Some(l.row_on),
+        animate: anim,
+        fade_enter: anim,
+        fade_exit: anim,
+        enter_dy: if anim { -8.0 } else { 0.0 },
+    })
     let name = label_style(mut v, l.text, 13.0, ui.FACE_MEDIUM)
     let project_name = label_style(mut v, l.quiet, 11.0, ui.FACE_SEMIBOLD)
     let quiet = label_style(mut v, l.quiet, 12.0, ui.FACE_REGULAR)
+    let drop_line = v.style(ui.Style { bg: .Some(l.accent), radius: 1.0 })
     let front = app.ws.front()
     let rows = app.ws.rows()
-    v.col("sidebar", ui.Box { w: .Fixed(w), h: .Fill, gap: 2.0, style: side }) { mut v =>
-        for ri in 0..rows.len() {
+    let line_at: Option<u64> = match app.drag {
+        .Some((_, g)) => .Some(g)
+        .None => .None
+    }
+    v.col("sidebar", ui.Box { w: .Fixed(w), h: .Fill, style: side }) { mut v =>
+        for ri in 0..rows.len() + 1u64 {
+            v.rect("drop-${ri}", ui.Box { w: .Fill, h: .Fixed(DROP_H), style: if line_at == .Some(ri) { drop_line } else { ui.StyleId.none() } })
+            if ri == rows.len() {
+                break
+            }
             let r = rows[ri]
             match r {
                 .Project { project } => {
                     let p = app.ws.projects[project]
                     let dot = v.style(ui.Style { bg: .Some(project_colour(p.colour)), radius: 4.0 })
-                    v.row_ix(ri, ui.Box { align: .Center, gap: 8.0, style: row }) { mut v =>
+                    v.row_ix(ri, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: 8.0, style: row }) { mut v =>
                         v.on_click(.Pick(r))
+                        v.on_right_click(.RowMenu(r))
+                        v.on_drag { ev => drag_msg(r, ri, ev) }
                         v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot })
                         if !app.compact {
                             v.text("name", std.text.ascii_upper_str(p.name), project_name)
@@ -693,8 +816,10 @@ fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
                     let t = app.terms[ti]
                     let on = front == .Some(id)
                     let a = if t.ended { Activity.Ended } else { t.watch.activity }
-                    v.row_ix(ri, ui.Box { align: .Center, gap: 8.0, style: if on { row_on } else { row } }) { mut v =>
+                    v.row(term_key(id), ui.Box { h: .Fixed(ROW_H), align: .Center, gap: 8.0, style: if on { row_on } else { row } }) { mut v =>
                         v.on_click(.Pick(r))
+                        v.on_right_click(.RowMenu(r))
+                        v.on_drag { ev => drag_msg(r, ri, ev) }
                         v.text("n", "${index + 1u64}", quiet)
                         if !app.compact {
                             v.text("name", t.label(app.home), name)
@@ -709,30 +834,155 @@ fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// Turns a drag on row `ri` into the row boundary nearest the pointer.
+fn drag_msg(r: Row, ri: u64, ev: ui.DragEvent) -> Option<Msg> {
+    if ev.kind == .Start {
+        return .None
+    }
+    let rows = std.f32.floor((ev.y - ev.rect.y - ROW_H / 2.0) / (ROW_H + DROP_H)).to_i64()
+    let gap = ri.to_i64() + 1i64 + rows
+    let moved = std.f32.abs(ev.dx) > DRAG_SLOP || std.f32.abs(ev.dy) > DRAG_SLOP
+    .Some(.Drag { row: r, gap: if gap < 0 { 0u64 } else { gap.to_u64() }, kind: ev.kind, moved })
+}
+
+fn pick_row(mut app: App, r: Row, now: u64) {
+    match r {
+        .Project { project } => {
+            if app.ws.current == project {
+                app.ws.toggle_collapsed(project)
+            } else {
+                app.ws.select(project, app.ws.projects[project].open)
+            }
+        }
+        .Terminal { project, index } => app.ws.select(project, index)
+    }
+    shown_changed(mut app, now)
+}
+
+fn menu_entries(app: App, r: Row) -> Vec<ui.kit.MenuEntry> {
+    match r {
+        .Terminal { project, .. } => {
+            let entries: Vec<ui.kit.MenuEntry> = [ui.kit.MenuEntry.Action { id: "rename", label: "Rename terminal" }]
+            if app.ws.projects.len() > 1 {
+                entries.push(.SectionHeader { label: "Move to project" })
+                for k in 0..app.ws.projects.len() {
+                    if k != project {
+                        entries.push(.Action { id: "move:${k}", label: app.ws.projects[k].name.clone() })
+                    }
+                }
+            }
+            entries.push(.Separator)
+            entries.push(.Action { id: "close-terminal", label: "Close terminal", destructive: true })
+            entries
+        }
+        .Project { project } => {
+            let collapse = if app.ws.projects[project].collapsed { "Expand project" } else { "Collapse project" }
+            [
+                ui.kit.MenuEntry.Action { id: "rename-project", label: "Rename project" },
+                .Action { id: "project-colour", label: "Colour project" },
+                .Action { id: "project-folder", label: "Set project folder" },
+                .Action { id: "collapse-project", label: collapse },
+                .Separator,
+                .Action { id: "close-project", label: "Close project", destructive: true },
+            ]
+        }
+    }
+}
+
+const MENU_W: f32 = 200.0
+
+fn draw_row_menu(app: App, r: Row, mut v: ui.View<Msg>) {
+    let entries = menu_entries(app, r)
+    let rows = app.ws.rows()
+    let ri = 0u64
+    while ri < rows.len() && rows[ri] != r {
+        ri += 1u64
+    }
+    // The popover keeps an 8 pt margin and its rows are 28 pt tall.
+    let below = SIDE_PAD_Y + (ri.to_f32() + 1.0) * (ROW_H + DROP_H) - 8.0
+    let tall = entries.len().to_f32() * 30.0 + 24.0
+    let top = std.f32.max(std.f32.min(below, app.window.h - tall), 0.0)
+    let left = std.f32.min(std.f32.max(side_width(app) - 48.0, 0.0), std.f32.max(app.window.w - MENU_W - 16.0, 0.0))
+    let veil = v.style(ui.Style { overlay: true, pad: ui.Insets { left, top } })
+    let theme = if background_kind(app.theme.bg) == .Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    v.col("menu", ui.Box { w: .Fill, h: .Fill, style: veil }) { mut v =>
+        v.on_click(.MenuClose)
+        ui.kit.menu_with(mut v, "rows", ui.kit.MenuState { open: true }, entries.view_of(), theme, ui.kit.MenuConfig { width: MENU_W, side: .Top }, .MenuClose) { i => .MenuPick(i) }
+    }
+}
+
+/// Runs a right-click menu choice on its row, which first comes to the front.
+fn menu_act(mut app: App, r: Row, id: str, now: u64) {
+    match r {
+        .Project { project } => app.ws.select(project, app.ws.projects[project].open)
+        .Terminal { project, index } => app.ws.select(project, index)
+    }
+    shown_changed(mut app, now)
+    if id.starts_with("move:") {
+        if app.ws.front() is .Some(t) {
+            app.ws.move_to_project(t, std.num.parse_u64(id[5..id.len()]) ?? 0u64)
+            shown_changed(mut app, now)
+        }
+    } else {
+        act(mut app, id, now)
+    }
+}
+
 fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
+    app.now = now
     match move msg {
         .PtyReady(id) => app.out.push(.Read(id))
         .HostsReady => {}
         .Event { id, e } => event(mut app, id, e, now, mut cmds)
-        .Pick(r) => {
-            match r {
-                .Project { project } => {
-                    if app.ws.current == project {
-                        app.ws.toggle_collapsed(project)
-                    } else {
-                        app.ws.select(project, app.ws.projects[project].open)
+        .Pick(r) => pick_row(mut app, r, now)
+        .Drag { row, gap, kind, moved } => {
+            match kind {
+                .Move => {
+                    if moved || app.drag is .Some(_) {
+                        app.drag = .Some((row, app.ws.drop_gap(row, gap)))
                     }
                 }
-                .Terminal { project, index } => app.ws.select(project, index)
+                .End => {
+                    if std.mem.take(mut app.drag) is .Some(_) {
+                        app.ws.drop(row, gap)
+                        shown_changed(mut app, now)
+                    } else {
+                        pick_row(mut app, row, now)
+                    }
+                }
+                _ => app.drag = .None
             }
-            shown_changed(mut app, now)
+        }
+        .RowMenu(r) => {
+            app.menu = .Some(r)
+            app.focus_pending = true
+        }
+        .MenuPick(i) => {
+            if std.mem.take(mut app.menu) is .Some(r) {
+                if menu_entries(app, r).get_cloned(i.to_u64()) is .Some(.Action { id, .. }) {
+                    menu_act(mut app, r, id, now)
+                }
+            }
+            app.focus_pending = true
+        }
+        .MenuClose => {
+            app.menu = .None
+            app.focus_pending = true
         }
         .Resized(info) => {
             app.window = info
             resize_all(mut app, now)
         }
         .Tick => {
+            if app.flash_until > 0 && now >= app.flash_until {
+                app.flash_until = 0u64
+                if find(app, app.flash_id) is .Some(i) {
+                    app.terms[i].commands.clear(mut app.terms[i].pane.term)
+                    app.terms[i].pane.snap_dirty = true
+                    app.terms[i].pane.flush_snapshot()
+                }
+            }
             for i in 0..app.terms.len() {
                 app.terms[i].tick(now, mut app.out)
             }
@@ -756,6 +1006,10 @@ fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock
             "full-screen" => cmds.fullscreen()
             _ => {}
         }
+    }
+    if app.focus_pending && app.menu is .Some(_) {
+        cmds.focus(ui.Id.root().child("window").child("menu").child("rows").child("frame").child("middle").child("panel").index(0u64).child("box").child("item"))
+        app.focus_pending = false
     }
     if app.focus_pending && app.palette is .Some(_) {
         cmds.focus(ui.Id.root().child("window").child("palette").child("card"))
@@ -927,6 +1181,12 @@ fn act(mut app: App, action: str, now: u64) {
         "wider-projects" => { app.side_w = std.f32.min(app.side_w + 20.0, SIDE_MAX); resize_all(mut app, now) }
         "narrower-projects" => { app.side_w = std.f32.max(app.side_w - 20.0, SIDE_MIN); resize_all(mut app, now) }
         "collapse-project" => app.ws.toggle_collapsed(app.ws.current)
+        "close-project" => {
+            for id in app.ws.close_project(app.ws.current) {
+                close_terminal(mut app, id, now)
+            }
+            shown_changed(mut app, now)
+        }
         "move-up" => app.ws.move_front(-1i64)
         "move-down" => app.ws.move_front(1i64)
         "move-project-up" => app.ws.move_project(-1i64)
@@ -990,8 +1250,15 @@ fn copy(mut app: App, with_command: bool, now: u64) {
         to_front(mut app, .Copy, now)
         return
     }
+    let id = t.id
+    let lit = app.settings.mark_commands && !t.commands.highlighted(t.pane.term)
     let text = t.commands.copy_text(t.pane.term, with_command)
     if !text.is_empty() {
+        if lit {
+            app.terms[i].commands.select_in(mut app.terms[i].pane, .Last, false)
+            app.flash_id = id
+            app.flash_until = now + FLASH_NS
+        }
         app.out.push(.Copy(move text))
     }
 }
@@ -1229,6 +1496,7 @@ fn action_label(action: str) -> str {
         "rename-project" => "Rename project"
         "project-colour" => "Colour project"
         "project-folder" => "Set project folder"
+        "close-project" => "Close project"
         "themes" => "Choose a theme"
         "bigger" => "Bigger text"
         "smaller" => "Smaller text"
@@ -1273,8 +1541,14 @@ fn terminal_items(app: App) -> Vec<Item> {
 
 fn host_items(app: App) -> Vec<Item> {
     let items: Vec<Item> = []
-    for h in app.hosts {
-        items.push(Item { label: h.name.clone(), detail: h.origin(), value: "host:${h.target}" })
+    for pass in 0..2 {
+        for h in app.hosts {
+            let marked = h.is_marked(app.settings.marked_hosts.view_of())
+            if marked == (pass == 0) {
+                let label = if marked { "\u{2605} ${h.name}" } else { h.name.clone() }
+                items.push(Item { label, detail: h.origin(), value: "host:${h.target}" })
+            }
+        }
     }
     items
 }
@@ -1559,6 +1833,7 @@ fn connect(mut app: App, target: str, now: u64) {
     new_terminal(mut app, .Some(line), now)
     if front_index(app) is .Some(i) {
         app.terms[i].name = target.clone()
+        app.terms[i].host = ssh_host(target)
     }
 }
 
@@ -1607,6 +1882,15 @@ fn link_items(app: App) -> Vec<Item> {
                     seen.push(url.clone())
                     items.push(Item { label: url.clone(), value: "link:${url}" })
                 }
+            }
+        }
+        let mails = mail_links(lines[k])
+        let m = mails.len()
+        while m > 0 {
+            m -= 1u64
+            if !seen.contains(mails[m]) {
+                seen.push(mails[m].clone())
+                items.push(Item { label: mails[m].clone(), value: "link:${mails[m]}" })
             }
         }
     }
@@ -1671,6 +1955,14 @@ fn current_saved(app: App) -> Saved {
     snapshot(app.ws, app.terms, app.layouts, sidebar, .Some(window))
 }
 
+/// Saves what each terminal showed, for `opens` "terminals". A session file that could not be read is left alone.
+fn keep_history(mut app: App, at_once: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if !app.restore_readable {
+        return
+    }
+    app.keeper.keep(history_dir() ?? "", app.settings.opens == "terminals", app.terms, std.sys.Clock.now(), at_once)
+}
+
 /// Writes what is open when it has changed, at most once a second. A file that could not be read is left alone.
 fn keep_saved(mut app: App, at_once: bool) needs { std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
@@ -1700,7 +1992,7 @@ fn apply_settings(mut app: App, s: Settings, now: u64) {
     app.sidebar = s.show_projects
     app.compact = s.compact_projects
     app.side_w = std.f32.clamp(s.project_width.to_f32() * app.font_size, SIDE_MIN, SIDE_MAX)
-    let name = s.theme_name(true)
+    let name = s.theme_name(app.system_dark)
     if name != app.theme_name {
         set_theme(mut app, name, now)
     }
@@ -1716,6 +2008,29 @@ fn apply_settings(mut app: App, s: Settings, now: u64) {
     resize_all(mut app, now)
 }
 
+/// Asks the system for its light or dark mode every few seconds, and changes the theme when it flips under a `system` theme mode.
+fn watch_appearance(mut app: App) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < app.appearance_checked + APPEARANCE_EVERY_NS {
+        return false
+    }
+    app.appearance_checked = now
+    let dark = system_dark(app.mac)
+    if dark == app.system_dark {
+        return false
+    }
+    app.system_dark = dark
+    let name = app.settings.theme_name(dark)
+    if name == app.theme_name {
+        return false
+    }
+    set_theme(mut app, name, now)
+    for i in 0..app.terms.len() {
+        dress(app.settings, mut app.terms[i], now)
+    }
+    true
+}
+
 /// Reloads the settings when their file changes, and writes back a theme picked from the menu.
 fn watch_settings(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
@@ -1729,7 +2044,7 @@ fn watch_settings(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
         app.out.push(.Open("file://${app.settings_file}"))
     }
     if !app.chosen_theme.is_empty() {
-        write_theme(app.settings_file, app.chosen_theme, true) catch { _ => {} }
+        write_theme(app.settings_file, app.chosen_theme, app.system_dark) catch { _ => {} }
         app.chosen_theme = ""
         app.settings_stamp = modified(app.settings_file)
     }
