@@ -25,6 +25,8 @@ pub enum Out {
     Open(str)
     Spawn { id: u64, cwd: str, size: vt.GridSize, command: Option<str> }
     Kill(u64)
+    /// A macro that runs out of sight: its output is copied, copied as a secret, or typed into `id`.
+    Macro { id: u64, command: str, cwd: str, then: str, name: str }
 }
 
 pub fn Term.new(id: u64, metrics: ui.terminal.CellMetrics, font_size: f32, cwd: str, size: vt.GridSize, move theme: ui.terminal.Theme) -> Term {

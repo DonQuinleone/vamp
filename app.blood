@@ -21,6 +21,10 @@ const CLOCK_EVERY_NS: u64 = 15_000_000_000u64
 const MESSAGE_NS: u64 = 3_000_000_000u64
 const SETTINGS_EVERY_NS: u64 = 1_000_000_000u64
 const SAVE_EVERY_NS: u64 = 1_000_000_000u64
+const SECRET_NS: u64 = 45_000_000_000u64
+const MACRO_TIMEOUT_NS: u64 = 120_000_000_000u64
+// Line editors such as ble.sh turn a Return that arrives with other input into a new line.
+const ENTER_AFTER_NS: u64 = 100_000_000u64
 const FONT_DEFAULT: f32 = 14.0
 
 pub struct App {
@@ -74,6 +78,11 @@ pub struct App {
     pub saved_checked: u64 = 0u64
     pub restore_file: str = ""
     pub restore_readable: bool = true
+    /// The secret a macro last copied, so it can be cleared from the clipboard.
+    pub secret: str = ""
+    pub secret_until: u64 = 0u64
+    /// Returns to press once the line a macro typed has been read: (terminal, when).
+    pub enters: Vec<(u64, u64)> = []
 }
 
 fn term_key(id: u64) -> str { "term-${id}" }
@@ -106,7 +115,7 @@ pub fn parse_options(args: [str]) -> Options {
 }
 
 const SHOT_SETTLE_NS: u64 = 1_500_000_000u64
-const KEYS_AFTER_NS: u64 = 800_000_000u64
+const KEYS_AFTER_NS: u64 = 2_000_000_000u64
 
 pub fn run(opts: Options) -> u8 needs {
     ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio,
@@ -141,7 +150,8 @@ pub fn run(opts: Options) -> u8 needs {
     let started = std.sys.Clock.now()
     while r.next(mut app, shell, draw, on) {
         if opts.screenshot is .Some(path) {
-            if std.sys.Clock.now() - started > SHOT_SETTLE_NS {
+            let settle = if opts.keys is .None { SHOT_SETTLE_NS } else { KEYS_AFTER_NS + SHOT_SETTLE_NS }
+            if std.sys.Clock.now() - started > settle {
                 let _ = r.with_window(ui.app.MAIN) { mut sh =>
                     if !sh.screenshot(path) { std.sys.Stdio.eprintln("vamp: could not save ${path}") }
                 }
@@ -192,7 +202,8 @@ pub fn run(opts: Options) -> u8 needs {
             fill_palette(mut app, kind)
             changed = true
         }
-        if carry_out(mut app, mut sessions) || changed || app.out.len() > 0 {
+        let secret_due = app.secret_until > 0 && std.sys.Clock.now() >= app.secret_until
+        if carry_out(mut app, mut sessions) || changed || app.out.len() > 0 || secret_due {
             let _ = r.with_window(ui.app.MAIN) { mut sh => window_work(mut app, mut sessions, mut sh) }
             r.invalidate(ui.app.MAIN)
         }
@@ -202,6 +213,9 @@ pub fn run(opts: Options) -> u8 needs {
     }
     if app.measured {
         keep_saved(mut app, true)
+    }
+    if !app.secret.is_empty() {
+        let _ = r.with_window(ui.app.MAIN) { mut sh => clear_secret(mut app, mut sh) }
     }
     Sessions.close_all(move sessions)
     0u8
@@ -351,6 +365,12 @@ fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if app.message_until > 0 {
         sh.at("message", app.message_until, .Tick)
     }
+    if app.secret_until > 0 {
+        sh.at("secret", app.secret_until, .Tick)
+    }
+    for (_, at) in app.enters {
+        sh.at("enter", at, .Tick)
+    }
 }
 
 /// Updates the branch and the clock. Returns whether the bar changed.
@@ -376,6 +396,17 @@ fn refresh_status(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
             changed = true
         }
         app.clock_next = now + CLOCK_EVERY_NS
+    }
+    if !app.enters.is_empty() {
+        let waiting: Vec<(u64, u64)> = []
+        for (id, at) in app.enters {
+            if now >= at {
+                app.out.push(.Send { id, bytes: std.bytes.Bytes.from_vec([13u8]) })
+            } else {
+                waiting.push((id, at))
+            }
+        }
+        app.enters = waiting
     }
     if app.message_until > 0 && now >= app.message_until {
         app.message = ""
@@ -828,7 +859,9 @@ fn act(mut app: App, action: str, now: u64) {
         "normal-size" => set_font(mut app, app.settings.normal_font_size.to_f32(), now)
         "quit" | "full-screen" => app.later.push(action.clone())
         _ => {
-            if number_of(action, "terminal-") is .Some(n) {
+            if action.starts_with("macro:") {
+                run_macro(mut app, action[6..action.len()].clone(), now)
+            } else if number_of(action, "terminal-") is .Some(n) {
                 app.ws.select_number(n)
                 shown_changed(mut app, now)
             } else if number_of(action, "project-") is .Some(n) {
@@ -985,7 +1018,7 @@ fn window_setup(mut app: App, mut sh: ui.Window) -> bool needs { ui.WindowHost, 
 }
 
 fn window_work(mut app: App, mut sessions: Sessions, mut sh: ui.Window) needs {
-    ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock,
+    ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process,
 } {
     let batch = std.mem.take(mut app.out)
     for o in move batch {
@@ -1003,8 +1036,12 @@ fn window_work(mut app: App, mut sessions: Sessions, mut sh: ui.Window) needs {
                     app.terms[i].input(.Paste(text), std.sys.Clock.now(), mut app.out)
                 }
             }
+            .Macro { id, command, cwd, then, name } => macro_output(mut app, mut sh, id, command, cwd, then, name)
             other => app.out.push(move other)
         }
+    }
+    if app.secret_until > 0 && std.sys.Clock.now() >= app.secret_until {
+        clear_secret(mut app, mut sh)
     }
     for i in 0..app.terms.len() {
         if app.terms[i].pane.has_pending_media_sync() {
@@ -1150,6 +1187,7 @@ fn refill(mut app: App) {
             all.append_move(move host_items(app))
             all.append_move(move tool_items(app))
             all.append_move(move action_items(app))
+            all.append_move(move macro_items(app))
             all
         }
         .Hosts => host_items(app)
@@ -1466,4 +1504,94 @@ fn watch_settings(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
     app.settings_stamp = modified(app.settings_file)
     apply_settings(mut app, load_settings(app.settings_file), now)
     true
+}
+
+
+fn macro_items(app: App) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for m in app.settings.macros {
+        items.push(Item { label: m.name.clone(), detail: "Macro", value: "act:macro:${m.name}" })
+    }
+    items
+}
+
+fn run_macro(mut app: App, name: str, now: u64) {
+    let found: Option<Macro> = .None
+    for m in app.settings.macros {
+        if m.name == name {
+            found = .Some(m.clone())
+        }
+    }
+    let .Some(m) = found else {
+        app.message = "No macro called ${name}"
+        app.message_until = now + MESSAGE_NS
+        return
+    }
+    match m.then {
+        "here" => {
+            if front_index(app) is .Some(i) {
+                app.terms[i].input(.Paste(m.command.clone()), now, mut app.out)
+                app.enters.push((app.terms[i].id, now + ENTER_AFTER_NS))
+            }
+        }
+        "open" => new_terminal(mut app, .Some(m.command.clone()), now)
+        _ => {
+            let (id, cwd) = match front_index(app) {
+                .Some(i) => (app.terms[i].id, app.terms[i].cwd.clone())
+                .None => (0u64, app.home.clone())
+            }
+            app.out.push(.Macro { id, command: m.command.clone(), cwd, then: m.then.clone(), name: m.name.clone() })
+        }
+    }
+}
+
+/// Runs a macro's command out of sight, with the user's shell, and does what the macro says with what it prints.
+fn macro_output(mut app: App, mut sh: ui.Window, id: u64, command: str, cwd: str, then: str, name: str) needs {
+    ui.WindowHost, std.sys.Process, std.sys.Env, std.sys.Clock,
+} {
+    let now = std.sys.Clock.now()
+    let c = std.sys.command(std.sys.Env.var("SHELL") ?? "/bin/sh")
+    c.args.push("-lc")
+    c.args.push(command.clone())
+    c.cwd = cwd.clone()
+    c.timeout_ns = MACRO_TIMEOUT_NS
+    let outs = std.sys.run_capture_batch([c], 1u64) catch { _ => [] }
+    let out = match outs.get_view(0) {
+        .Some(o) => std.text.from_utf8_lossy(o.stdout.view_of())
+        .None => ""
+    }
+    let text = out.trim_end().clone()
+    if text.is_empty() {
+        app.message = "${name} printed nothing"
+        app.message_until = now + MESSAGE_NS
+        return
+    }
+    match then {
+        "secret" => {
+            let _ = sh.clipboard_write(text)
+            app.secret = text
+            app.secret_until = now + SECRET_NS
+            app.message = "${name} copied for 45 seconds"
+        }
+        "type" => {
+            if find(app, id) is .Some(i) {
+                app.terms[i].input(.Paste(text), now, mut app.out)
+            }
+            app.message = ""
+        }
+        _ => {
+            let _ = sh.clipboard_write(text)
+            app.message = "${name} copied"
+        }
+    }
+    app.message_until = now + MESSAGE_NS
+}
+
+/// Clears a secret from the clipboard, unless something else has been copied since.
+fn clear_secret(mut app: App, mut sh: ui.Window) needs { ui.WindowHost } {
+    if (sh.clipboard_read() ?? "") == app.secret {
+        let _ = sh.clipboard_write("")
+    }
+    app.secret = ""
+    app.secret_until = 0u64
 }
