@@ -56,3 +56,144 @@ pub fn git_branch(dir: str) -> Option<str> needs { std.sys.Fs } {
         at = up
     }
 }
+
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    Plain
+    Quiet
+    Bad
+}
+
+/// What a status bar part shows, or a gap that takes the room left over.
+@derive(Eq, Show)
+pub enum Piece {
+    Text { id: str, text: str, tone: Tone }
+    Space
+}
+
+/// What the bar reads from the app. An empty string means there is nothing to show.
+pub struct Facts {
+    pub project: str = ""
+    pub terminal: str = ""
+    pub branch: str = ""
+    pub folder: str = ""
+    pub host: str = ""
+    pub result: Option<i32> = .None
+    pub time: str = ""
+    pub hints: str = ""
+    /// A transient note that takes the place of the hints.
+    pub message: str = ""
+}
+
+/// The last output of a command part, and when it runs next.
+pub struct PartRun {
+    pub command: str
+    pub cwd: str
+    pub text: str
+    pub next: u64
+}
+
+/// The parts in the order they are set, leaving out those with nothing to show.
+pub fn status_pieces(parts: [StatusPart], f: Facts, runs: [PartRun]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for p in parts {
+        match p.id {
+            "space" => out.push(.Space)
+            "terminal" => {
+                let text = if f.project.is_empty() { f.terminal.clone() } else { "${f.project}  ›  ${f.terminal}" }
+                if !text.is_empty() { out.push(.Text { id: "terminal", text, tone: .Plain }) }
+            }
+            "branch" => if !f.branch.is_empty() { out.push(.Text { id: "branch", text: "⎇ ${f.branch}", tone: .Quiet }) }
+            "folder" => if !f.folder.is_empty() { out.push(.Text { id: "folder", text: f.folder.clone(), tone: .Quiet }) }
+            "host" => if !f.host.is_empty() { out.push(.Text { id: "host", text: f.host.clone(), tone: .Plain }) }
+            "result" => {
+                if f.result is .Some(code) {
+                    if code != 0 { out.push(.Text { id: "result", text: "✗ ${code}", tone: .Bad }) }
+                }
+            }
+            "time" => if !f.time.is_empty() { out.push(.Text { id: "time", text: f.time.clone(), tone: .Quiet }) }
+            "hints" => {
+                if !f.message.is_empty() {
+                    out.push(.Text { id: "hints", text: f.message.clone(), tone: .Plain })
+                } else if !f.hints.is_empty() {
+                    out.push(.Text { id: "hints", text: f.hints.clone(), tone: .Quiet })
+                }
+            }
+            "command" => {
+                let shown = ran_text(runs, p.command)
+                if !shown.is_empty() { out.push(.Text { id: "command-${p.name}", text: shown, tone: .Quiet }) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn ran_text(runs: [PartRun], command: str) -> str {
+    for r in runs {
+        if r.command == command { return r.text.clone() }
+    }
+    ""
+}
+
+/// The first line of what a command printed, or nothing when it failed.
+pub fn first_line(output: str, ok: bool) -> str {
+    if !ok { return "" }
+    for line in output.split("\n") {
+        let t = line.trim()
+        if !t.is_empty() { return t.clone() }
+    }
+    ""
+}
+
+/// A folder with the home folder written as `~`.
+pub fn folder_text(cwd: str, home: str) -> str {
+    if cwd.is_empty() { return "" }
+    if cwd == home { return "~" }
+    if home.len() > 1 && cwd.starts_with("${home}/") { return "~${cwd[home.len()..cwd.len()]}" }
+    cwd.clone()
+}
+
+/// The host an `ssh` target connects to: its last argument, which is the destination.
+pub fn ssh_host(target: str) -> str {
+    let args = hosts.ssh_args(target)
+    if args.is_empty() { return "" }
+    args[args.len() - 1].clone()
+}
+
+/// The distinct commands that have never run in `cwd` or whose time has come.
+pub fn due_commands(parts: [StatusPart], cwd: str, runs: [PartRun], now: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in parts {
+        if p.id != "command" || p.command.is_empty() || out.contains(p.command) { continue }
+        let due = true
+        for r in runs {
+            if r.command == p.command && r.cwd == cwd && now < r.next { due = false }
+        }
+        if due { out.push(p.command.clone()) }
+    }
+    out
+}
+
+/// Keeps the newest output of `command`, and when it is due again.
+pub fn record_run(mut runs: Vec<PartRun>, command: str, cwd: str, text: str, next: u64) {
+    for i in 0..runs.len() {
+        if runs[i].command == command {
+            runs[i] = PartRun { command: command.clone(), cwd: cwd.clone(), text: text.clone(), next }
+            return
+        }
+    }
+    runs.push(PartRun { command: command.clone(), cwd: cwd.clone(), text: text.clone(), next })
+}
+
+/// The earliest time a command part runs again, or 0 when none is waiting.
+pub fn next_due(parts: [StatusPart], runs: [PartRun]) -> u64 {
+    let at = 0u64
+    for p in parts {
+        if p.id != "command" { continue }
+        for r in runs {
+            if r.command == p.command && (at == 0 || r.next < at) { at = r.next }
+        }
+    }
+    at
+}
