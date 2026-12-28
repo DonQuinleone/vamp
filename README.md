@@ -95,6 +95,8 @@ Settings live in `~/.config/vamp/settings.json`, or under `$XDG_CONFIG_HOME` if 
 }
 ```
 
+`theme` is `system`, `dark` or `light`. With `system`, Vamp follows the operating system's appearance, switching between `darkTheme` and `lightTheme` within a few seconds of the change. It asks macOS with `defaults` and GNOME with `gsettings`, and assumes dark where neither answers.
+
 `opens` chooses what comes back at start-up: `home` for one terminal, `projects` for the projects alone, `terminals` for projects with their terminals and splits, or `chosen` for the `startProjects` you list. A macro's `then` is `copy`, `secret`, `type`, `here` to run the command in this terminal, or `open` to run it in a new one.
 
 `statusParts` sets what the status bar shows, in order: `terminal`, `branch`, `folder`, `host` (the SSH host of a terminal opened with Connect), `result` (a red ✗ and the exit status of the last command that failed, when your shell marks its prompts), `time`, `hints` and `space`, a gap that pushes what follows to the right. An object with a `command` runs it with your shell in the terminal's folder every `every` seconds (30 by default) and shows the first line it prints, or nothing if it fails. A command that takes more than two seconds is stopped, and the bar waits for it meanwhile.
