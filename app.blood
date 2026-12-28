@@ -136,6 +136,8 @@ pub struct Options {
     pub keys: Option<str> = .None
     /// Reads one host source and prints what was found, for the window to run in the background.
     pub list_hosts: Option<str> = .None
+    /// `--hold` runs the session host instead of the app.
+    pub hold: bool = false
 }
 
 pub fn parse_options(args: [str]) -> Options {
@@ -148,6 +150,8 @@ pub fn parse_options(args: [str]) -> Options {
         } else if args[i] == "--cmd" && i + 1 < args.len() {
             o.command = .Some(args[i + 1].clone())
             i += 1
+        } else if args[i] == "--hold" {
+            o.hold = true
         } else if args[i] == "--keys" && i + 1 < args.len() {
             o.keys = .Some(args[i + 1].clone())
             i += 1
@@ -192,7 +196,7 @@ pub fn run(opts: Options) -> u8 needs {
     app.settings_stamp = modified(app.settings_file)
     apply_settings(mut app, load_settings(app.settings_file), std.sys.Clock.now())
     app.look = see_through(Look.from_theme(app.theme), app.settings)
-    let sessions = Sessions {}
+    let sessions = Sessions { hold: hold_path() ?? "", keep: app.settings.keep_running }
     let lookups = Lookups {}
     let first = true
     let keys_pressed = false
@@ -220,7 +224,15 @@ pub fn run(opts: Options) -> u8 needs {
             if opts.command is .Some(_) {
                 new_terminal(mut app, opts.command.clone(), std.sys.Clock.now())
             } else {
-                start(mut app, std.sys.Clock.now())
+                let held = if sessions.keep { sessions.held() } else { [] }
+                start(mut app, held, std.sys.Clock.now())
+                let open: Vec<u64> = []
+                if sessions.keep {
+                    for t in app.terms {
+                        open.push(t.id)
+                    }
+                }
+                sessions.keep_only(open)
             }
             changed = true
         }
@@ -277,7 +289,7 @@ pub fn run(opts: Options) -> u8 needs {
     if !app.secret.is_empty() {
         let _ = r.with_window(ui.app.MAIN) { mut sh => clear_secret(mut app, mut sh) }
     }
-    Sessions.close_all(move sessions)
+    Sessions.close_all(move sessions, app.settings.keep_running)
     Lookups.close_all(move lookups)
     0u8
 }
@@ -1318,7 +1330,7 @@ fn find(app: App, id: u64) -> Option<u64> {
 
 /// Carries out the effects that need only the processes, leaving the window's in `app.out`.
 /// Returns whether any terminal changed.
-fn carry_out(mut app: App, mut sessions: Sessions) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock } {
+fn carry_out(mut app: App, mut sessions: Sessions) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let changed = false
     let rounds = 0u64
     while has_process_work(app) && rounds < 8u64 {
@@ -1908,10 +1920,12 @@ fn opens_of(s: Settings) -> Opens {
 }
 
 /// Brings back what was open, as the settings say, or opens a shell at home.
-fn start(mut app: App, now: u64) needs { std.sys.Fs, std.sys.Env } {
+/// Terminals in `held` are still running in the session host, so they come back whatever `opens` says.
+fn start(mut app: App, held: Vec<u64>, now: u64) needs { std.sys.Fs, std.sys.Env } {
     app.restore_file = config_path() ?? ""
     let history = history_dir() ?? ""
-    let r = open(app.restore_file, history, opens_of(app.settings), app.next_id, app.home)
+    let opens = if held.is_empty() { opens_of(app.settings) } else { Opens.Terminals }
+    let r = open(app.restore_file, history, opens, app.next_id, app.home, app.settings.keep_running)
     app.restore_readable = r.readable
     app.ws = r.workspace.clone()
     app.layouts = r.layouts.clone()
@@ -1935,7 +1949,7 @@ fn start(mut app: App, now: u64) needs { std.sys.Fs, std.sys.Env } {
         t.command = sp.command.clone()
         t.watch = Watch.new(sp.kind, false)
         dress(app.settings, mut t, now)
-        if !sp.history.is_empty() {
+        if !sp.history.is_empty() && !held.contains(sp.id) {
             t.feed(sp.history.view_of(), now, mut app.out)
         }
         app.terms.push(move t)

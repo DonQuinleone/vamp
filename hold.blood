@@ -1,0 +1,144 @@
+namespace vamp
+
+/// A frame is a kind byte, a four-byte big-endian length and that many bytes of body.
+const FRAME_HEAD: u64 = 5u64
+/// A longer frame is a broken peer, not a terminal's output.
+const FRAME_MAX: u64 = 16_777_216u64
+
+const K_OPEN: u8 = 1u8
+const K_LIST: u8 = 2u8
+const K_IDS: u8 = 3u8
+const K_INPUT: u8 = 4u8
+const K_OUTPUT: u8 = 5u8
+const K_RESIZE: u8 = 6u8
+const K_KILL: u8 = 7u8
+const K_EXITED: u8 = 8u8
+const K_KEEP: u8 = 9u8
+
+@derive(std.Json)
+pub struct HoldOpen {
+    pub id: u64 = 0u64
+    pub rows: u64 = 24u64
+    pub cols: u64 = 80u64
+    pub cwd: str = ""
+    pub command: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct HoldSize {
+    pub rows: u64 = 24u64
+    pub cols: u64 = 80u64
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+}
+
+@derive(std.Json)
+priv struct HoldIds {
+    ids: Vec<u64> = []
+}
+
+/// What Vamp and its session host say to each other over one connection.
+pub enum Hold {
+    /// Attaches this connection to terminal `id`, starting it first if the host has none.
+    Open(HoldOpen)
+    /// Asks for the ids of the terminals the host keeps.
+    List
+    Ids(Vec<u64>)
+    Input(Vec<u8>)
+    Output(Vec<u8>)
+    Resize(HoldSize)
+    /// Ends the attached terminal.
+    Kill
+    /// The attached terminal's program has ended.
+    Exited
+    /// Ends every terminal not listed; the host leaves once it keeps none.
+    Keep(Vec<u64>)
+}
+
+priv fn frame(kind: u8, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(FRAME_HEAD + body.len)
+    b.push_byte(kind)
+    b.push_u32_be(body.len.to_u32())
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn json_frame(kind: u8, text: str) -> Vec<u8> {
+    frame(kind, std.bytes.of_str(text).view_of())
+}
+
+pub fn Hold.encode(m: Hold) -> Vec<u8> {
+    match m {
+        .Open(o) => json_frame(K_OPEN, std.json.encode(o))
+        .List => frame(K_LIST, [])
+        .Ids(ids) => json_frame(K_IDS, std.json.encode(HoldIds { ids: ids.clone() }))
+        .Input(bytes) => frame(K_INPUT, bytes.view_of())
+        .Output(bytes) => frame(K_OUTPUT, bytes.view_of())
+        .Resize(s) => json_frame(K_RESIZE, std.json.encode(s))
+        .Kill => frame(K_KILL, [])
+        .Exited => frame(K_EXITED, [])
+        .Keep(ids) => json_frame(K_KEEP, std.json.encode(HoldIds { ids: ids.clone() }))
+    }
+}
+
+/// Takes one whole message off the front of `buf`, or `None` while it is still arriving.
+pub fn take_hold(mut buf: std.bytes.Bytes) -> Option<Hold> fails { std.Malformed } {
+    if buf.len() < FRAME_HEAD {
+        return .None
+    }
+    let kind = buf.byte(0u64)
+    let len = (buf.byte(1u64).to_u64() << 24) | (buf.byte(2u64).to_u64() << 16) | (buf.byte(3u64).to_u64() << 8) | buf.byte(4u64).to_u64()
+    if len > FRAME_MAX {
+        fail std.Malformed { at: 1u64 }
+    }
+    let end = FRAME_HEAD + len
+    if buf.len() < end {
+        return .None
+    }
+    let body: Vec<u8> = buf.view_of()[FRAME_HEAD..end].to_vec()
+    let rest = buf.len() - end
+    buf.copy_within(0u64, end, rest)
+    buf.truncate(rest)
+    .Some(decode_hold(kind, move body)?)
+}
+
+priv fn decode_hold(kind: u8, move body: Vec<u8>) -> Hold fails { std.Malformed } {
+    match kind {
+        K_OPEN => .Open(hold_json<HoldOpen>(body)?)
+        K_LIST => .List
+        K_IDS => .Ids(hold_json<HoldIds>(body)?.ids)
+        K_INPUT => .Input(move body)
+        K_OUTPUT => .Output(move body)
+        K_RESIZE => .Resize(hold_json<HoldSize>(body)?)
+        K_KILL => .Kill
+        K_EXITED => .Exited
+        K_KEEP => .Keep(hold_json<HoldIds>(body)?.ids)
+        _ => fail std.Malformed { at: 0u64 }
+    }
+}
+
+priv fn hold_json<T: std.Json>(body: Vec<u8>) -> T fails { std.Malformed } {
+    let text = std.text.from_utf8_slice(body.view_of())?
+    try { std.json.decode<T>(text)? } catch { _ => fail std.Malformed { at: 5u64 } }
+}
+
+/// Where the session host listens: `$XDG_RUNTIME_DIR/vamp`, else `$XDG_STATE_HOME/vamp`, else `~/.local/state/vamp`.
+pub fn hold_path_in(runtime: Option<str>, state: Option<str>, home: Option<str>) -> Option<str> {
+    for dir in [runtime.clone(), state.clone()] {
+        if dir is .Some(d) {
+            if !d.is_empty() {
+                return .Some("${d}/vamp/hold.sock")
+            }
+        }
+    }
+    if home is .Some(h) {
+        if !h.is_empty() {
+            return .Some("${h}/.local/state/vamp/hold.sock")
+        }
+    }
+    .None
+}
+
+pub fn hold_path() -> Option<str> needs { std.sys.Env } {
+    hold_path_in(std.sys.Env.var("XDG_RUNTIME_DIR"), std.sys.Env.var("XDG_STATE_HOME"), std.sys.Env.var("HOME"))
+}
