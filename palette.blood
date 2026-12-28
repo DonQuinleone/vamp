@@ -12,6 +12,8 @@ pub enum PaletteKind {
     Commands
     /// A single line of text, such as a new name.
     Rename
+    /// A yes or no, such as whether to paste lines that would run at once.
+    Confirm
 }
 
 pub struct Item {

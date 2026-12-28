@@ -83,6 +83,8 @@ pub struct App {
     pub secret_until: u64 = 0u64
     /// Returns to press once the line a macro typed has been read: (terminal, when).
     pub enters: Vec<(u64, u64)> = []
+    /// Text waiting on the user's yes before it is pasted: (terminal, text).
+    pub held_paste: Option<(u64, str)> = .None
 }
 
 fn term_key(id: u64) -> str { "term-${id}" }
@@ -1032,8 +1034,14 @@ fn window_work(mut app: App, mut sessions: Sessions, mut sh: ui.Window) needs {
             .Open(url) => ui.desktop.open_url(url) catch { _ => {} }
             .Paste(id) => {
                 let text = sh.clipboard_read() ?? ""
+                let now = std.sys.Clock.now()
                 if find(app, id) is .Some(i) {
-                    app.terms[i].input(.Paste(text), std.sys.Clock.now(), mut app.out)
+                    if runs_at_once(app.terms[i], text) {
+                        app.held_paste = .Some((id, text))
+                        open_palette(mut app, .Confirm, now)
+                    } else {
+                        app.terms[i].input(.Paste(text), now, mut app.out)
+                    }
                 }
             }
             .Macro { id, command, cwd, then, name } => macro_output(mut app, mut sh, id, command, cwd, then, name)
@@ -1162,6 +1170,7 @@ fn open_palette(mut app: App, kind: PaletteKind, now: u64) {
         .Links => "Open a link"
         .Commands => "Find a command"
         .Rename => ""
+        .Confirm => "Paste lines that will run as they arrive?"
     }
     let before = match kind {
         .Themes => app.theme_name.clone()
@@ -1194,6 +1203,13 @@ fn refill(mut app: App) {
         .Tools => tool_items(app)
         .Shortcuts => action_items(app)
         .Links => link_items(app)
+        .Confirm => {
+            let lines = match app.held_paste {
+                .Some((_, text)) => line_count(text)
+                .None => 0u64
+            }
+            [Item { label: "Paste ${lines} lines", value: "paste:yes" }, Item { label: "Don't paste", value: "paste:no" }]
+        }
         .Themes => {
             let out: Vec<Item> = []
             for name in theme_names() {
@@ -1236,6 +1252,7 @@ fn close_palette(mut app: App, now: u64) {
         }
     }
     app.palette = .None
+    app.held_paste = .None
     app.focus_pending = true
 }
 
@@ -1295,6 +1312,17 @@ fn choose_at(mut app: App, k: u64, now: u64) {
         if hosts.parse_target(p.query) is .Some(h) {
             connect(mut app, h.target, now)
         }
+        return
+    }
+    if p.kind == .Confirm {
+        if value == "paste:yes" {
+            if std.mem.take(mut app.held_paste) is .Some((id, text)) {
+                if find(app, id) is .Some(i) {
+                    app.terms[i].input(.Paste(text), now, mut app.out)
+                }
+            }
+        }
+        app.held_paste = .None
         return
     }
     if value.starts_with("term:") {
@@ -1575,9 +1603,13 @@ fn macro_output(mut app: App, mut sh: ui.Window, id: u64, command: str, cwd: str
         }
         "type" => {
             if find(app, id) is .Some(i) {
-                app.terms[i].input(.Paste(text), now, mut app.out)
+                if runs_at_once(app.terms[i], text) {
+                    app.message = "${name} printed several lines, and this program would run each one, so nothing was typed"
+                } else {
+                    app.terms[i].input(.Paste(text), now, mut app.out)
+                    app.message = ""
+                }
             }
-            app.message = ""
         }
         _ => {
             let _ = sh.clipboard_write(text)
@@ -1594,4 +1626,15 @@ fn clear_secret(mut app: App, mut sh: ui.Window) needs { ui.WindowHost } {
     }
     app.secret = ""
     app.secret_until = 0u64
+}
+
+
+fn line_count(text: str) -> u64 {
+    text.trim_end().split("\n").len()
+}
+
+/// Whether pasting `text` would run lines as they arrive: it has a line break and the program can't tell a paste from typing.
+fn runs_at_once(t: Term, text: str) -> bool {
+    let breaks = text.trim_end().contains("\n") || text.trim_end().contains("\r")
+    breaks && !t.pane.term.modes().bracketed_paste
 }
