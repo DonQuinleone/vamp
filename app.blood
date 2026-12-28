@@ -6,6 +6,10 @@ pub enum Msg {
     PaletteChoose(u64)
     PaletteClose
     Pick(Row)
+    Drag { row: Row, gap: u64, kind: ui.DragKind, moved: bool }
+    RowMenu(Row)
+    MenuPick(u32)
+    MenuClose
     PtyReady(u64)
     Resized(ui.WindowInfo)
     Tick
@@ -17,6 +21,11 @@ const SIDE_MIN: f32 = 140.0
 const SIDE_MAX: f32 = 480.0
 const SIDE_COMPACT: f32 = 52.0
 const STATUS_H: f32 = 26.0
+const ROW_H: f32 = 24.0
+// The gap above each row, where the line shows while a row is dragged.
+const DROP_H: f32 = 2.0
+const SIDE_PAD_Y: f32 = 10.0
+const DRAG_SLOP: f32 = 4.0
 const CLOCK_EVERY_NS: u64 = 15_000_000_000u64
 const MESSAGE_NS: u64 = 3_000_000_000u64
 const SETTINGS_EVERY_NS: u64 = 1_000_000_000u64
@@ -94,6 +103,10 @@ pub struct App {
     pub open_h: f32 = 600.0
     pub glass_on: bool = false
     pub open_settings: bool = false
+    /// The row being dragged and the row boundary it would land at.
+    pub drag: Option<(Row, u64)> = .None
+    /// The row whose right-click menu is open.
+    pub menu: Option<Row> = .None
 }
 
 fn term_key(id: u64) -> str { "term-${id}" }
@@ -466,6 +479,9 @@ fn draw(_id: ui.app.Main, app: App, mut v: ui.View<Msg>) {
     if app.palette is .Some(p) {
         draw_palette(app, p, mut v)
     }
+    if app.menu is .Some(r) {
+        draw_row_menu(app, r, mut v)
+    }
     }
 }
 
@@ -627,28 +643,39 @@ pub fn Term.label(t: Term, home: str) -> str {
 fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
     let l = app.look
     let w = side_width(app)
-    let side = v.style(ui.Style { bg: .Some(l.side), pad: ui.Insets.xy(6.0, 10.0) })
+    let side = v.style(ui.Style { bg: .Some(l.side), pad: ui.Insets.xy(6.0, SIDE_PAD_Y) })
     let row = v.style(ui.Style {
-        pad: ui.Insets.xy(8.0, 6.0),
+        pad: ui.Insets.xy(8.0, 0.0),
         radius: 6.0,
         hover_bg: .Some(l.row_hover),
         pressed_bg: .Some(l.row_on),
     })
-    let row_on = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 6.0, bg: .Some(l.row_on) })
+    let row_on = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), radius: 6.0, bg: .Some(l.row_on) })
     let name = label_style(mut v, l.text, 13.0, ui.FACE_MEDIUM)
     let project_name = label_style(mut v, l.quiet, 11.0, ui.FACE_SEMIBOLD)
     let quiet = label_style(mut v, l.quiet, 12.0, ui.FACE_REGULAR)
+    let drop_line = v.style(ui.Style { bg: .Some(l.accent), radius: 1.0 })
     let front = app.ws.front()
     let rows = app.ws.rows()
-    v.col("sidebar", ui.Box { w: .Fixed(w), h: .Fill, gap: 2.0, style: side }) { mut v =>
-        for ri in 0..rows.len() {
+    let line_at: Option<u64> = match app.drag {
+        .Some((_, g)) => .Some(g)
+        .None => .None
+    }
+    v.col("sidebar", ui.Box { w: .Fixed(w), h: .Fill, style: side }) { mut v =>
+        for ri in 0..rows.len() + 1u64 {
+            v.rect("drop-${ri}", ui.Box { w: .Fill, h: .Fixed(DROP_H), style: if line_at == .Some(ri) { drop_line } else { ui.StyleId.none() } })
+            if ri == rows.len() {
+                break
+            }
             let r = rows[ri]
             match r {
                 .Project { project } => {
                     let p = app.ws.projects[project]
                     let dot = v.style(ui.Style { bg: .Some(project_colour(p.colour)), radius: 4.0 })
-                    v.row_ix(ri, ui.Box { align: .Center, gap: 8.0, style: row }) { mut v =>
+                    v.row_ix(ri, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: 8.0, style: row }) { mut v =>
                         v.on_click(.Pick(r))
+                        v.on_right_click(.RowMenu(r))
+                        v.on_drag { ev => drag_msg(r, ri, ev) }
                         v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot })
                         if !app.compact {
                             v.text("name", std.text.ascii_upper_str(p.name), project_name)
@@ -674,8 +701,10 @@ fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
                     let t = app.terms[ti]
                     let on = front == .Some(id)
                     let a = if t.ended { Activity.Ended } else { t.watch.activity }
-                    v.row_ix(ri, ui.Box { align: .Center, gap: 8.0, style: if on { row_on } else { row } }) { mut v =>
+                    v.row_ix(ri, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: 8.0, style: if on { row_on } else { row } }) { mut v =>
                         v.on_click(.Pick(r))
+                        v.on_right_click(.RowMenu(r))
+                        v.on_drag { ev => drag_msg(r, ri, ev) }
                         v.text("n", "${index + 1u64}", quiet)
                         if !app.compact {
                             v.text("name", t.label(app.home), name)
@@ -690,23 +719,139 @@ fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// Turns a drag on row `ri` into the row boundary nearest the pointer.
+fn drag_msg(r: Row, ri: u64, ev: ui.DragEvent) -> Option<Msg> {
+    if ev.kind == .Start {
+        return .None
+    }
+    let rows = std.f32.floor((ev.y - ev.rect.y - ROW_H / 2.0) / (ROW_H + DROP_H)).to_i64()
+    let gap = ri.to_i64() + 1i64 + rows
+    let moved = std.f32.abs(ev.dx) > DRAG_SLOP || std.f32.abs(ev.dy) > DRAG_SLOP
+    .Some(.Drag { row: r, gap: if gap < 0 { 0u64 } else { gap.to_u64() }, kind: ev.kind, moved })
+}
+
+fn pick_row(mut app: App, r: Row, now: u64) {
+    match r {
+        .Project { project } => {
+            if app.ws.current == project {
+                app.ws.toggle_collapsed(project)
+            } else {
+                app.ws.select(project, app.ws.projects[project].open)
+            }
+        }
+        .Terminal { project, index } => app.ws.select(project, index)
+    }
+    shown_changed(mut app, now)
+}
+
+fn menu_entries(app: App, r: Row) -> Vec<ui.kit.MenuEntry> {
+    match r {
+        .Terminal { project, .. } => {
+            let entries: Vec<ui.kit.MenuEntry> = [ui.kit.MenuEntry.Action { id: "rename", label: "Rename terminal" }]
+            if app.ws.projects.len() > 1 {
+                entries.push(.SectionHeader { label: "Move to project" })
+                for k in 0..app.ws.projects.len() {
+                    if k != project {
+                        entries.push(.Action { id: "move:${k}", label: app.ws.projects[k].name.clone() })
+                    }
+                }
+            }
+            entries.push(.Separator)
+            entries.push(.Action { id: "close-terminal", label: "Close terminal", destructive: true })
+            entries
+        }
+        .Project { project } => {
+            let collapse = if app.ws.projects[project].collapsed { "Expand project" } else { "Collapse project" }
+            [
+                ui.kit.MenuEntry.Action { id: "rename-project", label: "Rename project" },
+                .Action { id: "project-colour", label: "Colour project" },
+                .Action { id: "project-folder", label: "Set project folder" },
+                .Action { id: "collapse-project", label: collapse },
+                .Separator,
+                .Action { id: "close-project", label: "Close project", destructive: true },
+            ]
+        }
+    }
+}
+
+const MENU_W: f32 = 200.0
+
+fn draw_row_menu(app: App, r: Row, mut v: ui.View<Msg>) {
+    let entries = menu_entries(app, r)
+    let rows = app.ws.rows()
+    let ri = 0u64
+    while ri < rows.len() && rows[ri] != r {
+        ri += 1u64
+    }
+    // The popover keeps an 8 pt margin and its rows are 28 pt tall.
+    let below = SIDE_PAD_Y + (ri.to_f32() + 1.0) * (ROW_H + DROP_H) - 8.0
+    let tall = entries.len().to_f32() * 30.0 + 24.0
+    let top = std.f32.max(std.f32.min(below, app.window.h - tall), 0.0)
+    let left = std.f32.min(std.f32.max(side_width(app) - 48.0, 0.0), std.f32.max(app.window.w - MENU_W - 16.0, 0.0))
+    let veil = v.style(ui.Style { overlay: true, pad: ui.Insets { left, top } })
+    let theme = if background_kind(app.theme.bg) == .Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    v.col("menu", ui.Box { w: .Fill, h: .Fill, style: veil }) { mut v =>
+        v.on_click(.MenuClose)
+        ui.kit.menu_with(mut v, "rows", ui.kit.MenuState { open: true }, entries.view_of(), theme, ui.kit.MenuConfig { width: MENU_W, side: .Top }, .MenuClose) { i => .MenuPick(i) }
+    }
+}
+
+/// Runs a right-click menu choice on its row, which first comes to the front.
+fn menu_act(mut app: App, r: Row, id: str, now: u64) {
+    match r {
+        .Project { project } => app.ws.select(project, app.ws.projects[project].open)
+        .Terminal { project, index } => app.ws.select(project, index)
+    }
+    shown_changed(mut app, now)
+    if id.starts_with("move:") {
+        if app.ws.front() is .Some(t) {
+            app.ws.move_to_project(t, std.num.parse_u64(id[5..id.len()]) ?? 0u64)
+            shown_changed(mut app, now)
+        }
+    } else {
+        act(mut app, id, now)
+    }
+}
+
 fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     match move msg {
         .PtyReady(id) => app.out.push(.Read(id))
         .Event { id, e } => event(mut app, id, e, now, mut cmds)
-        .Pick(r) => {
-            match r {
-                .Project { project } => {
-                    if app.ws.current == project {
-                        app.ws.toggle_collapsed(project)
-                    } else {
-                        app.ws.select(project, app.ws.projects[project].open)
+        .Pick(r) => pick_row(mut app, r, now)
+        .Drag { row, gap, kind, moved } => {
+            match kind {
+                .Move => {
+                    if moved || app.drag is .Some(_) {
+                        app.drag = .Some((row, app.ws.drop_gap(row, gap)))
                     }
                 }
-                .Terminal { project, index } => app.ws.select(project, index)
+                .End => {
+                    if std.mem.take(mut app.drag) is .Some(_) {
+                        app.ws.drop(row, gap)
+                        shown_changed(mut app, now)
+                    } else {
+                        pick_row(mut app, row, now)
+                    }
+                }
+                _ => app.drag = .None
             }
-            shown_changed(mut app, now)
+        }
+        .RowMenu(r) => {
+            app.menu = .Some(r)
+            app.focus_pending = true
+        }
+        .MenuPick(i) => {
+            if std.mem.take(mut app.menu) is .Some(r) {
+                if menu_entries(app, r).get_cloned(i.to_u64()) is .Some(.Action { id, .. }) {
+                    menu_act(mut app, r, id, now)
+                }
+            }
+            app.focus_pending = true
+        }
+        .MenuClose => {
+            app.menu = .None
+            app.focus_pending = true
         }
         .Resized(info) => {
             app.window = info
@@ -736,6 +881,10 @@ fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock
             "full-screen" => cmds.fullscreen()
             _ => {}
         }
+    }
+    if app.focus_pending && app.menu is .Some(_) {
+        cmds.focus(ui.Id.root().child("window").child("menu").child("rows").child("frame").child("middle").child("panel").index(0u64).child("box").child("item"))
+        app.focus_pending = false
     }
     if app.focus_pending && app.palette is .Some(_) {
         cmds.focus(ui.Id.root().child("window").child("palette").child("card"))
@@ -907,6 +1056,12 @@ fn act(mut app: App, action: str, now: u64) {
         "wider-projects" => { app.side_w = std.f32.min(app.side_w + 20.0, SIDE_MAX); resize_all(mut app, now) }
         "narrower-projects" => { app.side_w = std.f32.max(app.side_w - 20.0, SIDE_MIN); resize_all(mut app, now) }
         "collapse-project" => app.ws.toggle_collapsed(app.ws.current)
+        "close-project" => {
+            for id in app.ws.close_project(app.ws.current) {
+                close_terminal(mut app, id, now)
+            }
+            shown_changed(mut app, now)
+        }
         "move-up" => app.ws.move_front(-1i64)
         "move-down" => app.ws.move_front(1i64)
         "move-project-up" => app.ws.move_project(-1i64)
@@ -1209,6 +1364,7 @@ fn action_label(action: str) -> str {
         "rename-project" => "Rename project"
         "project-colour" => "Colour project"
         "project-folder" => "Set project folder"
+        "close-project" => "Close project"
         "themes" => "Choose a theme"
         "bigger" => "Bigger text"
         "smaller" => "Smaller text"

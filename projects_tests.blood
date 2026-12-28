@@ -99,3 +99,56 @@ test "project colours cycle through the palette" {
     assert w.projects[8].colour == 0u64
     assert w.projects[9].colour == 1u64
 }
+
+priv fn two_projects() -> Workspace {
+    let w = three()
+    w.new_project("Work", "")
+    w.add(7u64)
+    w
+}
+
+test "a terminal dragged down its project lands where the line is" {
+    let w = two_projects()
+    w.drop(Row.Terminal { project: 0u64, index: 0u64 }, 3u64)
+    assert w.projects[0].terms == [2u64, 1u64, 3u64]
+    assert w.current == 0u64 && w.front() == .Some(1u64)
+    w.drop(Row.Terminal { project: 0u64, index: 2u64 }, 1u64)
+    assert w.projects[0].terms == [3u64, 2u64, 1u64]
+}
+
+test "a terminal dropped where it already is stays put" {
+    let w = two_projects()
+    w.drop(Row.Terminal { project: 0u64, index: 1u64 }, 2u64)
+    assert w.projects[0].terms == [1u64, 2u64, 3u64]
+    w.drop(Row.Terminal { project: 0u64, index: 1u64 }, 3u64)
+    assert w.projects[0].terms == [1u64, 2u64, 3u64]
+}
+
+test "a terminal dragged into another project is followed there" {
+    let w = two_projects()
+    w.drop(Row.Terminal { project: 0u64, index: 1u64 }, 5u64)
+    assert w.projects[0].terms == [1u64, 3u64]
+    assert w.projects[1].terms == [2u64, 7u64]
+    assert w.current == 1u64 && w.front() == .Some(2u64)
+    w.drop(Row.Terminal { project: 1u64, index: 1u64 }, 0u64)
+    assert w.projects[0].terms == [7u64, 1u64, 3u64]
+}
+
+test "a terminal dropped on a collapsed project goes to its end and opens it" {
+    let w = two_projects()
+    w.toggle_collapsed(0u64)
+    w.drop(Row.Terminal { project: 1u64, index: 0u64 }, 1u64)
+    assert w.projects[0].terms == [1u64, 2u64, 3u64, 7u64]
+    assert !w.projects[0].collapsed && w.front() == .Some(7u64)
+}
+
+test "a dragged project lands between projects and the current one stays current" {
+    let w = two_projects()
+    w.new_project("Play", "")
+    assert w.drop_gap(Row.Project { project: 2u64 }, 2u64) == 4u64
+    w.drop(Row.Project { project: 2u64 }, 2u64)
+    assert w.projects[1].name == "Play" && w.projects[2].name == "Work"
+    assert w.current == 1u64
+    w.drop(Row.Project { project: 0u64 }, 99u64)
+    assert w.projects[2].name == "Home" && w.current == 0u64
+}

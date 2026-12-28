@@ -14,7 +14,7 @@ Vamp keeps your shells in projects, remembers every command you ran, and puts yo
 
 ## Features
 
-- **Projects.** Group terminals into projects in the sidebar, each with its own colour and folder. Move them, collapse them, and jump to any of them by number.
+- **Projects.** Group terminals into projects in the sidebar, each with its own colour and folder. Drag a terminal or project to move it, right-click one for its menu, collapse projects, and jump to any of them by number.
 - **Splits.** Split a terminal side by side or one above the other, move between splits with the arrow keys, resize them and zoom one to fill the window. The split you're typing in is framed in its project's colour.
 - **Command tracking.** Jump back through the commands you ran, highlight one or several, and copy their output with or without the command line. It reads the marks modern shells send and falls back to watching what you type, so it works over SSH and in shells that send nothing.
 - **Find anything.** Cmd+K finds terminals, hosts, AI tools, macros and every action. Cmd+J lists the commands in a terminal and Cmd+L the links in it.
