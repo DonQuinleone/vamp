@@ -5,6 +5,7 @@ pub enum Msg {
     PaletteKey(ui.InputEvent)
     PaletteChoose(u64)
     PaletteClose
+    Settings(SetMsg)
     Pick(Row)
     PtyReady(u64)
     Resized(ui.WindowInfo)
@@ -94,6 +95,7 @@ pub struct App {
     pub open_h: f32 = 600.0
     pub glass_on: bool = false
     pub open_settings: bool = false
+    pub settings_view: SettingsView = SettingsView {}
 }
 
 fn term_key(id: u64) -> str { "term-${id}" }
@@ -466,6 +468,9 @@ fn draw(_id: ui.app.Main, app: App, mut v: ui.View<Msg>) {
     if app.palette is .Some(p) {
         draw_palette(app, p, mut v)
     }
+    if app.settings_view.shown {
+        draw_settings(app, mut v)
+    }
     }
 }
 
@@ -722,6 +727,7 @@ fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock
             choose_at(mut app, k, now)
         }
         .PaletteClose => close_palette(mut app, now)
+        .Settings(m) => settings_msg(mut app, m)
         .Close => cmds.quit()
     }
     if !app.hold.is_empty() && now >= app.hold_at {
@@ -736,6 +742,10 @@ fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock
             "full-screen" => cmds.fullscreen()
             _ => {}
         }
+    }
+    if app.focus_pending && app.settings_view.shown {
+        cmds.focus(ui.Id.root().child("window").child("settings").child("card"))
+        app.focus_pending = false
     }
     if app.focus_pending && app.palette is .Some(_) {
         cmds.focus(ui.Id.root().child("window").child("palette").child("card"))
@@ -890,7 +900,8 @@ fn act(mut app: App, action: str, now: u64) {
             app.palette = .Some(Palette { kind: .Commands, title: "Colour this project", items })
             app.focus_pending = true
         }
-        "settings" => app.open_settings = true
+        "settings" => open_settings_view(mut app, "")
+        "settings-file" => app.open_settings = true
         "themes" => open_palette(mut app, .Themes, now)
         "split-right" => split(mut app, false, now)
         "split-down" => split(mut app, true, now)
@@ -939,6 +950,8 @@ fn act(mut app: App, action: str, now: u64) {
         _ => {
             if action.starts_with("macro:") {
                 run_macro(mut app, action[6..action.len()].clone(), now)
+            } else if action.starts_with("settings:") {
+                open_settings_view(mut app, action[9..action.len()].clone())
             } else if number_of(action, "terminal-") is .Some(n) {
                 app.ws.select_number(n)
                 shown_changed(mut app, now)
@@ -1206,6 +1219,7 @@ fn action_label(action: str) -> str {
         "search" => "Find anything"
         "shortcuts" => "See every shortcut"
         "settings" => "Settings"
+        "settings-file" => "Open settings.json"
         "rename-project" => "Rename project"
         "project-colour" => "Colour project"
         "project-folder" => "Set project folder"
@@ -1231,7 +1245,7 @@ fn action_items(app: App) -> Vec<Item> {
         seen.push(b.action.clone())
         items.push(Item { label: name, detail: keys_label(b.keys.view_of(), app.mac), value: "act:${b.action}" })
     }
-    for (action, label) in [("themes", "Choose a theme"), ("rename-project", "Rename project"), ("project-colour", "Colour project"), ("project-folder", "Set project folder"), ("settings", "Settings")] {
+    for (action, label) in [("themes", "Choose a theme"), ("rename-project", "Rename project"), ("project-colour", "Colour project"), ("project-folder", "Set project folder"), ("settings", "Settings"), ("settings-file", "Open settings.json")] {
         if !seen.contains(action) {
             items.push(Item { label: label.clone(), value: "act:${action}" })
         }
@@ -1654,6 +1668,7 @@ fn apply_settings(mut app: App, s: Settings, now: u64) {
 /// Reloads the settings when their file changes, and writes back a theme picked from the menu.
 fn watch_settings(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
+    write_settings_view(mut app)
     if app.open_settings {
         app.open_settings = false
         if !(std.sys.Fs.exists(app.settings_file) ?? false) {

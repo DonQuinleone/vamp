@@ -1,0 +1,716 @@
+namespace vamp
+
+/// What the settings view sends back to `on`.
+pub enum SetMsg {
+    Page(u64)
+    Close
+    OpenFile
+    /// Writes one setting as it is.
+    Put { key: str, value: std.json.Value }
+    /// Opens the theme list for `darkTheme` or `lightTheme`, or closes it with `""`.
+    Pick(str)
+    Choose(str)
+    /// A text field changed: which one, and its text now.
+    Text { field: str, text: str }
+    Rebind(str)
+    Key(ui.InputEvent)
+    HostKind(u64)
+    AddHost
+    RemoveHost(u64)
+    MacroThen(u64)
+    EditMacro(u64)
+    SaveMacro
+    CancelMacro
+    RemoveMacro(u64)
+    AddTool
+    RemoveTool(u64)
+}
+
+/// A shortcut waiting to be written: the action, the keys it had and the keys it gets.
+pub struct Rebind {
+    pub action: str
+    pub old: Vec<str>
+    pub spec: str
+}
+
+/// The settings view over the window, and what it has yet to write to the settings file.
+pub struct SettingsView {
+    pub shown: bool = false
+    pub page: u64 = 0u64
+    pub picking: str = ""
+    pub filter: str = ""
+    pub matches: Vec<str> = []
+    /// The action waiting for its new keys to be pressed.
+    pub rebinding: str = ""
+    /// Why the last add or save did nothing.
+    pub note: str = ""
+    pub font: str = ""
+    pub tool: str = ""
+    pub host_kind: u64 = 0u64
+    pub host_path: str = ""
+    pub host_name: str = ""
+    pub host_command: str = ""
+    pub macro_at: Option<u64> = .None
+    pub macro_name: str = ""
+    pub macro_command: str = ""
+    pub macro_then: u64 = 0u64
+    pub tool_name: str = ""
+    pub tool_command: str = ""
+    pub writes: Vec<Change> = []
+    pub rebinds: Vec<Rebind> = []
+}
+
+const PAGES: [str; 6] = ["General", "Appearance", "Keyboard", "Hosts", "Macros", "Tools"]
+const PAGE_KEYS: [str; 6] = ["general", "appearance", "keyboard", "hosts", "macros", "tools"]
+const HOST_KINDS: [str; 8] = ["ssh-config", "known-hosts", "ansible", "terraform", "tailscale", "netbird", "coder", "command"]
+const HOST_LABELS: [str; 8] = ["SSH", "Known", "Ansible", "Terraform", "Tailscale", "NetBird", "Coder", "Command"]
+const THENS: [str; 5] = ["copy", "secret", "type", "here", "open"]
+const THEN_LABELS: [str; 5] = ["Copy", "Secret", "Type", "Run here", "Open"]
+const NAV_W: f32 = 180.0
+const CARD_MAX_W: f32 = 900.0
+const SEGMENT_W: f32 = 84.0
+const FIELD_W: f32 = 280.0
+const LISTED_THEMES: u64 = 200u64
+
+priv fn position_in(list: [str], want: str) -> u64 {
+    for i in 0..list.len() {
+        if list[i] == want { return i }
+    }
+    0u64
+}
+
+priv fn text_json(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn list_json(items: [std.json.Value]) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for x in items {
+        out.push(x.clone())
+    }
+    .List { items: move out }
+}
+
+/// Opens the view at `page` (`general`, `keyboard` and so on), or where it was left.
+pub fn open_settings_view(mut app: App, page: str) {
+    app.settings_view.open(page, app.settings)
+    app.palette = .None
+    app.focus_pending = true
+}
+
+pub fn SettingsView.open(mut s: SettingsView, page: str, settings: Settings) {
+    if !page.is_empty() {
+        s.page = position_in(PAGE_KEYS, page)
+    }
+    s.shown = true
+    s.picking = ""
+    s.rebinding = ""
+    s.note = ""
+    s.font = settings.font.clone()
+    s.tool = settings.tool.clone()
+}
+
+/// Queues a setting to write, replacing one for the same key that has not been written yet.
+priv fn queue(mut s: SettingsView, key: str, move value: std.json.Value) {
+    let kept: Vec<Change> = []
+    for c in std.mem.take(mut s.writes) {
+        if c.key != key { kept.push(c.clone()) }
+    }
+    kept.push(Change { key: key.clone(), value })
+    s.writes = move kept
+}
+
+priv fn theme_kind(key: str) -> ui.terminal.ThemeKind {
+    if key == "lightTheme" { .Light } else { .Dark }
+}
+
+/// The host sources in use: those written, or the two Vamp reads when none are.
+pub fn shown_sources(s: Settings) -> Vec<hosts.Source> {
+    if s.host_sources.is_empty() { [.SshConfig, .KnownHosts] } else { s.host_sources.clone() }
+}
+
+pub fn source_json(src: hosts.Source) -> std.json.Value {
+    let o = std.json.object()
+    match src {
+        .SshConfig => o.push("from", text_json("ssh-config"))
+        .KnownHosts => o.push("from", text_json("known-hosts"))
+        .Ansible(path) => {
+            o.push("from", text_json("ansible"))
+            if !path.is_empty() { o.push("path", text_json(path)) }
+        }
+        .Terraform(path) => {
+            o.push("from", text_json("terraform"))
+            if !path.is_empty() { o.push("path", text_json(path)) }
+        }
+        .Tailscale => o.push("from", text_json("tailscale"))
+        .NetBird => o.push("from", text_json("netbird"))
+        .Coder => o.push("from", text_json("coder"))
+        .Command { name, command } => {
+            o.push("from", text_json("command"))
+            o.push("name", text_json(name))
+            o.push("command", text_json(command))
+        }
+    }
+    o.finish()
+}
+
+/// The source the add form describes, if it is complete.
+pub fn drafted_source(kind: u64, path: str, name: str, command: str) -> Option<hosts.Source> {
+    let o = std.json.object()
+    o.push("from", text_json(HOST_KINDS[std.num.min(kind, HOST_KINDS.len() - 1u64)]))
+    if !path.trim().is_empty() { o.push("path", text_json(path.trim())) }
+    o.push("name", text_json(name.trim()))
+    o.push("command", text_json(command.trim()))
+    hosts.Source.from_json(o.finish())
+}
+
+pub fn macro_json(m: Macro) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", text_json(m.name))
+    o.push("command", text_json(m.command))
+    o.push("then", text_json(m.then))
+    o.finish()
+}
+
+pub fn tool_json(t: UserTool) -> std.json.Value {
+    let o = std.json.object()
+    if !t.name.is_empty() { o.push("name", text_json(t.name)) }
+    o.push("command", text_json(t.command))
+    if !t.icon.is_empty() { o.push("icon", text_json(t.icon)) }
+    o.finish()
+}
+
+/// The macros with the one at `at` replaced by `m`, or `m` added at the end; `None` when another
+/// macro already has its name.
+pub fn macros_with(list: [Macro], at: Option<u64>, m: Macro) -> Option<Vec<Macro>> {
+    let out: Vec<Macro> = []
+    for i in 0..list.len() {
+        if at == .Some(i) {
+            out.push(m.clone())
+        } else if list[i].name == m.name {
+            return .None
+        } else {
+            out.push(list[i].clone())
+        }
+    }
+    if at is .None || at.unwrap_or(0u64) >= list.len() {
+        out.push(m.clone())
+    }
+    .Some(out)
+}
+
+pub fn settings_msg(mut app: App, move m: SetMsg) {
+    if m is .OpenFile {
+        app.open_settings = true
+        return
+    }
+    let was = app.settings_view.shown
+    app.settings_view.update(app.settings, app.keymap, m)
+    if was && !app.settings_view.shown {
+        app.focus_pending = true
+    }
+}
+
+/// Carries out what the view asked for, queueing what it writes.
+pub fn SettingsView.update(mut s: SettingsView, settings: Settings, keymap: Keymap, move m: SetMsg) {
+    match move m {
+        .Page(i) => {
+            s.page = i
+            s.picking = ""
+            s.rebinding = ""
+            s.note = ""
+        }
+        .Close => {
+            s.shown = false
+            s.rebinding = ""
+        }
+        .OpenFile => {}
+        .Put { key, value } => queue(mut s, key, value)
+        .Pick(key) => {
+            s.picking = key.clone()
+            s.filter = ""
+            s.matches = if key.is_empty() { [] } else { filter_names("", .Some(theme_kind(key))) }
+        }
+        .Choose(name) => {
+            queue(mut s, s.picking.clone(), text_json(name))
+            s.picking = ""
+        }
+        .Text { field, text } => {
+            match field {
+                "font" => {
+                    s.font = text.clone()
+                    queue(mut s, "font", text_json(text))
+                }
+                "tool" => {
+                    s.tool = text.clone()
+                    queue(mut s, "tool", text_json(text.trim()))
+                }
+                "filter" => {
+                    s.filter = text.clone()
+                    s.matches = filter_names(text, .Some(theme_kind(s.picking)))
+                }
+                "host_path" => s.host_path = text
+                "host_name" => s.host_name = text
+                "host_command" => s.host_command = text
+                "macro_name" => s.macro_name = text
+                "macro_command" => s.macro_command = text
+                "tool_name" => s.tool_name = text
+                "tool_command" => s.tool_command = text
+                _ => {}
+            }
+        }
+        .Rebind(action) => s.rebinding = if s.rebinding == action { "" } else { action }
+        .Key(e) => s.pressed(keymap, e)
+        .HostKind(i) => s.host_kind = i
+        .AddHost => {
+            let .Some(src) = drafted_source(s.host_kind, s.host_path, s.host_name, s.host_command) else {
+                s.note = "A command source needs a name and a command"
+                return
+            }
+            let items: Vec<std.json.Value> = []
+            for x in shown_sources(settings) {
+                items.push(source_json(x))
+            }
+            items.push(source_json(src))
+            queue(mut s, "hosts", list_json(items.view_of()))
+            s.host_path = ""
+            s.host_name = ""
+            s.host_command = ""
+            s.note = ""
+        }
+        .RemoveHost(k) => {
+            let items: Vec<std.json.Value> = []
+            let all = shown_sources(settings)
+            for i in 0..all.len() {
+                if i != k { items.push(source_json(all[i])) }
+            }
+            queue(mut s, "hosts", list_json(items.view_of()))
+        }
+        .MacroThen(i) => s.macro_then = i
+        .EditMacro(i) => {
+            if settings.macros.get_view(i) is .Some(mc) {
+                s.macro_at = .Some(i)
+                s.macro_name = mc.name.clone()
+                s.macro_command = mc.command.clone()
+                s.macro_then = position_in(THENS, mc.then)
+            }
+        }
+        .SaveMacro => {
+            let mc = Macro { name: s.macro_name.trim().clone(), command: s.macro_command.trim().clone(), then: THENS[std.num.min(s.macro_then, 4u64)] }
+            if mc.name.is_empty() || mc.command.is_empty() {
+                s.note = "A macro needs a name and a command"
+                return
+            }
+            let .Some(list) = macros_with(settings.macros.view_of(), s.macro_at, mc) else {
+                s.note = "There is already a macro called ${s.macro_name.trim()}"
+                return
+            }
+            let items: Vec<std.json.Value> = []
+            for x in list {
+                items.push(macro_json(x))
+            }
+            queue(mut s, "macros", list_json(items.view_of()))
+            clear_macro(mut s)
+        }
+        .CancelMacro => clear_macro(mut s)
+        .RemoveMacro(k) => {
+            let items: Vec<std.json.Value> = []
+            for i in 0..settings.macros.len() {
+                if i != k { items.push(macro_json(settings.macros[i])) }
+            }
+            queue(mut s, "macros", list_json(items.view_of()))
+            if s.macro_at == .Some(k) { clear_macro(mut s) }
+        }
+        .AddTool => {
+            if s.tool_command.trim().is_empty() {
+                s.note = "A tool needs a command"
+                return
+            }
+            let items: Vec<std.json.Value> = []
+            for t in settings.tools {
+                items.push(tool_json(t))
+            }
+            items.push(tool_json(UserTool { name: s.tool_name.trim().clone(), command: s.tool_command.trim().clone() }))
+            queue(mut s, "tools", list_json(items.view_of()))
+            s.tool_name = ""
+            s.tool_command = ""
+            s.note = ""
+        }
+        .RemoveTool(k) => {
+            let items: Vec<std.json.Value> = []
+            for i in 0..settings.tools.len() {
+                if i != k { items.push(tool_json(settings.tools[i])) }
+            }
+            queue(mut s, "tools", list_json(items.view_of()))
+        }
+    }
+}
+
+priv fn clear_macro(mut s: SettingsView) {
+    s.macro_at = .None
+    s.macro_name = ""
+    s.macro_command = ""
+    s.macro_then = 0u64
+    s.note = ""
+}
+
+/// A key pressed in the view: the new shortcut while one is being changed, otherwise Escape or
+/// the settings shortcut, which close the theme list or the view.
+priv fn SettingsView.pressed(mut s: SettingsView, keymap: Keymap, e: ui.InputEvent) {
+    let .Key { key, .. } = e.kind else { return }
+    let c = chord_of(key, e.mods)
+    let plain_escape = key is .Escape && !c.cmd && !c.ctrl && !c.alt && !c.shift
+    if !s.rebinding.is_empty() {
+        if !plain_escape {
+            let old: Vec<str> = []
+            for b in keymap.bindings {
+                if b.action == s.rebinding { old.push(keys_spec(b.keys.view_of())) }
+            }
+            s.rebinds.push(Rebind { action: s.rebinding.clone(), old, spec: chord_spec(c) })
+        }
+        s.rebinding = ""
+        return
+    }
+    if plain_escape && !s.picking.is_empty() {
+        s.picking = ""
+        return
+    }
+    s.shown = false
+}
+
+/// Writes what the view has queued. The reload that follows applies it.
+pub fn write_settings_view(mut app: App) needs { std.sys.Fs } {
+    if app.settings_view.writes.is_empty() && app.settings_view.rebinds.is_empty() {
+        return
+    }
+    let failed = false
+    let writes = std.mem.take(mut app.settings_view.writes)
+    if !writes.is_empty() {
+        write_changes(app.settings_file, writes.view_of()) catch { _ => failed = true }
+    }
+    for r in std.mem.take(mut app.settings_view.rebinds) {
+        write_shortcut(app.settings_file, r.action, r.old.view_of(), r.spec) catch { _ => failed = true }
+    }
+    if failed {
+        app.settings_view.note = "Could not write settings.json, so it was left as it was"
+    }
+    app.settings_checked = 0u64
+}
+
+priv fn kit_theme_of(app: App) -> ui.tokens.Theme {
+    if background_kind(app.theme.bg) is .Dark { .Dark } else { .Light }
+}
+
+priv fn put_msg(key: str, move value: std.json.Value) -> Msg {
+    Msg.Settings(SetMsg.Put { key: key.clone(), value })
+}
+
+pub fn draw_settings(app: App, mut v: ui.View<Msg>) {
+    let s = app.settings_view
+    let l = app.look
+    let kt = kit_theme_of(app)
+    let veil = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0u32, 0.45)), pad: ui.Insets.xy(0.0, 32.0) })
+    let card = v.style(ui.Style { bg: .Some(l.bg), radius: 12.0, border_w: 1.0, border: .Some(l.line), clip_children: true })
+    let nav = v.style(ui.Style { bg: .Some(l.side), pad: ui.Insets.xy(10.0, 14.0) })
+    let row = v.style(ui.Style { pad: ui.Insets.xy(10.0, 7.0), radius: 6.0, hover_bg: .Some(l.row_hover) })
+    let row_on = v.style(ui.Style { pad: ui.Insets.xy(10.0, 7.0), radius: 6.0, bg: .Some(l.row_on) })
+    let name = label_style(mut v, l.text, 13.0, ui.FACE_MEDIUM)
+    let body = v.style(ui.Style { pad: ui.Insets.xy(28.0, 22.0) })
+    let w = std.f32.min(app.window.w - 48.0, CARD_MAX_W)
+    let h = std.f32.max(app.window.h - 64.0, 200.0)
+    let inner = w - NAV_W - 56.0
+    let rebinding = !s.rebinding.is_empty()
+    let closing: Option<Chord> = .None
+    if app.keymap.keys_for("settings") is .Some(keys) {
+        if keys.len() == 1 { closing = .Some(keys[0]) }
+    }
+    v.col("settings", ui.Box { w: .Fill, h: .Fill, align: .Center, style: veil }) { mut v =>
+        v.row("card", ui.Box { w: .Fixed(w), h: .Fixed(h), style: card }) { mut v =>
+            v.on_input { move e =>
+                match e.kind {
+                    .Key { key, .. } => {
+                        let c = chord_of(key, e.mods)
+                        if rebinding || key is .Escape || closing == .Some(c) { .Send(.Settings(.Key(e))) } else { .Pass }
+                    }
+                    _ => .Pass
+                }
+            }
+            v.col("nav", ui.Box { w: .Fixed(NAV_W), h: .Fill, gap: 2.0, style: nav }) { mut v =>
+                v.text("title", "Settings", label_style(mut v, l.quiet, 11.0, ui.FACE_SEMIBOLD))
+                v.spacer("under-title", .Fill, .Fixed(8.0))
+                for i in 0..PAGES.len() {
+                    v.row_ix(i, ui.Box { style: if i == s.page { row_on } else { row } }) { mut v =>
+                        v.on_click(.Settings(.Page(i)))
+                        v.text("name", PAGES[i], name)
+                    }
+                }
+                v.spacer("space", .Fill, .Fill)
+                ui.kit.button(mut v, "file", "Open settings.json", ui.kit.ButtonStyle { fill: true }, kt, .Settings(.OpenFile))
+                v.spacer("between", .Fill, .Fixed(6.0))
+                ui.kit.button(mut v, "done", "Done", ui.kit.ButtonStyle { fill: true, kind: .Primary }, kt, .Settings(.Close))
+            }
+            v.scroll("page", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: body }) { mut v =>
+                v.text("heading", PAGES[std.num.min(s.page, 5u64)], label_style(mut v, l.text, 20.0, ui.FACE_SEMIBOLD))
+                v.spacer("under-heading", .Fill, .Fixed(10.0))
+                let warn = label_style(mut v, l.accent, 12.0, ui.FACE_MEDIUM)
+                if !s.note.is_empty() {
+                    v.text("note", s.note, warn)
+                } else if !app.settings.problems.is_empty() {
+                    v.text("note", app.settings.problems[0], warn)
+                }
+                match s.page {
+                    0 => general_page(app, kt, mut v)
+                    1 => appearance_page(app, kt, inner, mut v)
+                    2 => keyboard_page(app, kt, mut v)
+                    3 => hosts_page(app, kt, inner, mut v)
+                    4 => macros_page(app, kt, mut v)
+                    _ => tools_page(app, kt, mut v)
+                }
+            }
+        }
+    }
+}
+
+/// A row with a title on the left and its control on the right.
+priv fn line(mut v: ui.View<Msg>, key: str, title: str, l: Look, control: |mut ui.View<Msg>| -> ()) {
+    let st = label_style(mut v, l.text, 13.0, ui.FACE_REGULAR)
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) })
+    v.row(key, ui.Box { h: .Fixed(44.0), align: .Center, gap: 12.0, style: pad }) { mut v =>
+        v.text("title", title, st)
+        v.spacer("gap", .Fill, .Fixed(0.0))
+        control(mut v)
+    }
+}
+
+priv fn heading(mut v: ui.View<Msg>, key: str, title: str, l: Look) {
+    v.spacer("${key}-above", .Fill, .Fixed(12.0))
+    v.text(key, title, label_style(mut v, l.quiet, 11.0, ui.FACE_SEMIBOLD))
+    v.spacer("${key}-below", .Fill, .Fixed(4.0))
+}
+
+priv fn choice(mut v: ui.View<Msg>, key: str, title: str, labels: [str], values: [str], current: str, l: Look, kt: ui.tokens.Theme) {
+    let at = position_in(values, current)
+    line(mut v, key, title, l) { mut v =>
+        ui.kit.segments(mut v, "pick", labels, at, SEGMENT_W * labels.len().to_f32(), kt) { i => put_msg(key, text_json(values[i])) }
+    }
+}
+
+priv fn toggle(mut v: ui.View<Msg>, key: str, title: str, on: bool, kt: ui.tokens.Theme) {
+    ui.kit.switch(mut v, key, title, on, put_msg(key, std.json.Value.Bool { value: !on }), kt)
+}
+
+priv fn field_style(mut v: ui.View<Msg>, l: Look, empty: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        // The hint shows while the field is empty, and should not pass for a value.
+        color: .Some(if empty { l.quiet } else { l.text }),
+        bg: .Some(l.side),
+        border_w: 1.0,
+        border: .Some(l.line),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+}
+
+priv fn text_box(mut v: ui.View<Msg>, key: str, hint: str, value: str, l: Look) {
+    let st = field_style(mut v, l, value.is_empty())
+    v.field(key, hint, value, ui.FieldSpec { w: .Fixed(FIELD_W), h: .Fixed(32.0), style: st }) { move t => .Settings(.Text { field: key.clone(), text: t }) }
+}
+
+priv fn general_page(app: App, kt: ui.tokens.Theme, mut v: ui.View<Msg>) {
+    let s = app.settings
+    let l = app.look
+    choice(mut v, "opens", "At start-up, open", ["Home", "Projects", "Terminals", "Chosen"], ["home", "projects", "terminals", "chosen"], s.opens, l, kt)
+    choice(mut v, "window", "Window", ["Last size", "Maximised", "Full screen"], ["last", "maximised", "full-screen"], s.window, l, kt)
+    toggle(mut v, "keepRunning", "Keep running with no windows open", s.keep_running, kt)
+    toggle(mut v, "holdToQuit", "Hold the keys to quit", s.hold_to_quit, kt)
+    toggle(mut v, "holdToClose", "Hold the keys to close a terminal", s.hold_to_close, kt)
+    toggle(mut v, "showStatusBar", "Show the status bar", s.show_status_bar, kt)
+    toggle(mut v, "showProjects", "Show the projects", s.show_projects, kt)
+    toggle(mut v, "newestFirst", "List the newest commands first", s.newest_first, kt)
+}
+
+priv fn appearance_page(app: App, kt: ui.tokens.Theme, inner: f32, mut v: ui.View<Msg>) {
+    let s = app.settings
+    let view = app.settings_view
+    let l = app.look
+    let quiet = label_style(mut v, l.quiet, 13.0, ui.FACE_REGULAR)
+    choice(mut v, "theme", "Theme", ["System", "Dark", "Light"], ["system", "dark", "light"], s.theme_mode, l, kt)
+    for (key, title, current) in [("darkTheme", "Dark theme", s.dark_theme.clone()), ("lightTheme", "Light theme", s.light_theme.clone())] {
+        line(mut v, key, title, l) { mut v =>
+            v.text("current", current, quiet)
+            let open = view.picking == key
+            ui.kit.button(mut v, "choose", if open { "Close" } else { "Choose" }, ui.kit.ButtonStyle { size: .Sm }, kt, .Settings(.Pick(if open { "" } else { key.clone() })))
+        }
+        if view.picking == key {
+            theme_list(app, current, inner, mut v)
+        }
+    }
+    line(mut v, "font", "Font", l) { mut v => text_box(mut v, "font", "System monospace", view.font, l) }
+    line(mut v, "fontSize", "Text size", l) { mut v =>
+        let size = s.font_size
+        ui.kit.button(mut v, "smaller", "−", ui.kit.ButtonStyle { size: .Sm }, kt, put_msg("fontSize", std.json.Value.from_f64(std.f64.max(size - 1.0, 6.0))))
+        v.text("size", "${size.to_u64()} pt", quiet)
+        ui.kit.button(mut v, "bigger", "+", ui.kit.ButtonStyle { size: .Sm }, kt, put_msg("fontSize", std.json.Value.from_f64(std.f64.min(size + 1.0, 200.0))))
+    }
+    choice(mut v, "cursor", "Cursor", ["Block", "Bar", "Underline", "Outline"], ["block", "bar", "underline", "outline"], s.cursor, l, kt)
+    choice(mut v, "cursorBlink", "Cursor blinks", ["As asked", "Always", "Never"], ["program", "on", "off"], s.cursor_blink, l, kt)
+    line(mut v, "transparency", "Transparency", l) { mut v =>
+        v.text("amount", "${s.transparency}%", quiet)
+        let spec = ui.kit.SliderSpec { min: 0.0, max: 90.0, step: 5.0, width: 220.0 }
+        ui.kit.slider(mut v, "slider", "Transparency", s.transparency.to_f32(), spec, kt) { x => put_msg("transparency", std.json.Value.from_u64(x.to_u64())) }
+    }
+    toggle(mut v, "blur", "Blur what shows through", s.blur, kt)
+}
+
+priv fn theme_list(app: App, current: str, inner: f32, mut v: ui.View<Msg>) {
+    let view = app.settings_view
+    let l = app.look
+    let row = v.style(ui.Style { pad: ui.Insets.xy(10.0, 5.0), radius: 6.0, hover_bg: .Some(l.row_hover) })
+    let row_on = v.style(ui.Style { pad: ui.Insets.xy(10.0, 5.0), radius: 6.0, bg: .Some(l.row_on) })
+    let name = label_style(mut v, l.text, 13.0, ui.FACE_REGULAR)
+    let quiet = label_style(mut v, l.quiet, 12.0, ui.FACE_REGULAR)
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(16.0, 4.0) })
+    v.col("themes", ui.Box { w: .Fixed(inner), gap: 6.0, style: pad }) { mut v =>
+        text_box(mut v, "filter", "Filter themes", view.filter, l)
+        v.scroll("list", ui.Box { w: .Fill, h: .Fixed(240.0) }) { mut v =>
+            for i in 0..std.num.min(view.matches.len(), LISTED_THEMES) {
+                let t = view.matches[i]
+                v.row_ix(i, ui.Box { style: if t == current { row_on } else { row } }) { mut v =>
+                    v.on_click(.Settings(.Choose(t.clone())))
+                    v.text("name", t, name)
+                }
+            }
+        }
+        if view.matches.len() > LISTED_THEMES {
+            v.text("more", "${view.matches.len() - LISTED_THEMES} more: type to narrow the list", quiet)
+        }
+    }
+}
+
+priv fn keyboard_page(app: App, kt: ui.tokens.Theme, mut v: ui.View<Msg>) {
+    let s = app.settings
+    let view = app.settings_view
+    let l = app.look
+    let quiet = label_style(mut v, l.quiet, 13.0, ui.FACE_REGULAR)
+    let waiting = label_style(mut v, l.accent, 13.0, ui.FACE_MEDIUM)
+    choice(mut v, "keymap", "Keymap", ["Standard", "tmux"], ["standard", "tmux"], s.keymap, l, kt)
+    if app.mac {
+        choice(mut v, "optionAsAlt", "Option acts as Alt", ["Neither", "Left", "Right", "Both"], ["none", "left", "right", "both"], s.option_as_alt, l, kt)
+    }
+    heading(mut v, "shortcuts", "SHORTCUTS", l)
+    let seen: Vec<str> = []
+    let k = 0u64
+    for b in app.keymap.bindings {
+        let title = action_label(b.action)
+        if title.is_empty() || seen.contains(b.action) {
+            continue
+        }
+        seen.push(b.action.clone())
+        let action = b.action.clone()
+        let keys = keys_label(b.keys.view_of(), app.mac)
+        v.col_ix(k, ui.Box {}) { mut v =>
+            line(mut v, "shortcut", title, l) { mut v =>
+                if view.rebinding == action {
+                    v.text("keys", "Press the new keys, or Esc", waiting)
+                } else {
+                    v.text("keys", keys, quiet)
+                }
+                ui.kit.button(mut v, "change", if view.rebinding == action { "Cancel" } else { "Change" }, ui.kit.ButtonStyle { size: .Sm }, kt, .Settings(.Rebind(action.clone())))
+            }
+        }
+        k += 1u64
+    }
+}
+
+priv fn hosts_page(app: App, kt: ui.tokens.Theme, inner: f32, mut v: ui.View<Msg>) {
+    let view = app.settings_view
+    let l = app.look
+    let all = shown_sources(app.settings)
+    for i in 0..all.len() {
+        v.col_ix(i, ui.Box {}) { mut v =>
+            line(mut v, "source", all[i].label(), l) { mut v =>
+                ui.kit.button(mut v, "remove", "Remove", ui.kit.ButtonStyle { size: .Sm }, kt, .Settings(.RemoveHost(i)))
+            }
+        }
+    }
+    heading(mut v, "add", "ADD A SOURCE", l)
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(16.0, 4.0) })
+    v.row("kinds", ui.Box { style: pad }) { mut v =>
+        ui.kit.segments(mut v, "kind", HOST_LABELS, view.host_kind, std.f32.min(inner - 32.0, 640.0), kt) { i => .Settings(.HostKind(i)) }
+    }
+    let kind = HOST_KINDS[std.num.min(view.host_kind, 7u64)]
+    if kind == "ansible" || kind == "terraform" {
+        line(mut v, "path", "Folder or file", l) { mut v => text_box(mut v, "host_path", "Empty for the default", view.host_path, l) }
+    }
+    if kind == "command" {
+        line(mut v, "name", "Name", l) { mut v => text_box(mut v, "host_name", "Lab", view.host_name, l) }
+        line(mut v, "command", "Command", l) { mut v => text_box(mut v, "host_command", "Prints hosts as JSON", view.host_command, l) }
+    }
+    line(mut v, "add-row", "", l) { mut v =>
+        ui.kit.button(mut v, "add", "Add source", ui.kit.ButtonStyle { size: .Sm, kind: .Primary }, kt, .Settings(.AddHost))
+    }
+}
+
+priv fn macros_page(app: App, kt: ui.tokens.Theme, mut v: ui.View<Msg>) {
+    let view = app.settings_view
+    let l = app.look
+    let quiet = label_style(mut v, l.quiet, 12.0, ui.FACE_REGULAR)
+    let macros = app.settings.macros
+    if macros.is_empty() {
+        v.text("none", "No macros yet. A macro runs a command and does something with what it prints.", quiet)
+    }
+    for i in 0..macros.len() {
+        let mc = macros[i]
+        v.col_ix(i, ui.Box {}) { mut v =>
+            line(mut v, "macro", mc.name, l) { mut v =>
+                v.text("what", "${mc.command}  ›  ${THEN_LABELS[position_in(THENS, mc.then)]}", quiet)
+                ui.kit.button(mut v, "edit", "Edit", ui.kit.ButtonStyle { size: .Sm }, kt, .Settings(.EditMacro(i)))
+                ui.kit.button(mut v, "remove", "Remove", ui.kit.ButtonStyle { size: .Sm }, kt, .Settings(.RemoveMacro(i)))
+            }
+        }
+    }
+    heading(mut v, "form", if view.macro_at is .Some(_) { "EDIT MACRO" } else { "ADD A MACRO" }, l)
+    line(mut v, "name", "Name", l) { mut v => text_box(mut v, "macro_name", "Bank password", view.macro_name, l) }
+    line(mut v, "command", "Command", l) { mut v => text_box(mut v, "macro_command", "pass show bank", view.macro_command, l) }
+    line(mut v, "then", "Then", l) { mut v =>
+        ui.kit.segments(mut v, "then", THEN_LABELS, view.macro_then, SEGMENT_W * 5.0, kt) { i => .Settings(.MacroThen(i)) }
+    }
+    line(mut v, "save-row", "", l) { mut v =>
+        if view.macro_at is .Some(_) {
+            ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle { size: .Sm }, kt, .Settings(.CancelMacro))
+        }
+        ui.kit.button(mut v, "save", if view.macro_at is .Some(_) { "Save macro" } else { "Add macro" }, ui.kit.ButtonStyle { size: .Sm, kind: .Primary }, kt, .Settings(.SaveMacro))
+    }
+}
+
+priv fn tools_page(app: App, kt: ui.tokens.Theme, mut v: ui.View<Msg>) {
+    let view = app.settings_view
+    let l = app.look
+    let quiet = label_style(mut v, l.quiet, 12.0, ui.FACE_REGULAR)
+    let keys = match app.keymap.keys_for("new-tool") {
+        .Some(k) => keys_label(k.view_of(), app.mac)
+        .None => "New AI terminal"
+    }
+    line(mut v, "tool", "${keys} starts", l) { mut v => text_box(mut v, "tool", "Ask which tool each time", view.tool, l) }
+    heading(mut v, "yours", "YOUR TOOLS", l)
+    let tools = app.settings.tools
+    if tools.is_empty() {
+        v.text("none", "Tools found on your PATH are listed already. Add any others here.", quiet)
+    }
+    for i in 0..tools.len() {
+        let t = tools[i]
+        v.col_ix(i, ui.Box {}) { mut v =>
+            line(mut v, "tool", if t.name.is_empty() { t.command } else { t.name }, l) { mut v =>
+                v.text("command", t.command, quiet)
+                ui.kit.button(mut v, "remove", "Remove", ui.kit.ButtonStyle { size: .Sm }, kt, .Settings(.RemoveTool(i)))
+            }
+        }
+    }
+    heading(mut v, "add", "ADD A TOOL", l)
+    line(mut v, "name", "Name", l) { mut v => text_box(mut v, "tool_name", "My agent", view.tool_name, l) }
+    line(mut v, "command", "Command", l) { mut v => text_box(mut v, "tool_command", "my-agent --yolo", view.tool_command, l) }
+    line(mut v, "add-row", "", l) { mut v =>
+        ui.kit.button(mut v, "add", "Add tool", ui.kit.ButtonStyle { size: .Sm, kind: .Primary }, kt, .Settings(.AddTool))
+    }
+}

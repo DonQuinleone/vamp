@@ -370,3 +370,43 @@ pub fn keys_label(keys: [Chord], mac: bool) -> str {
     }
     std.text.join(parts, " ")
 }
+
+/// How a chord is written in the `keys` setting, such as `Cmd+Shift+T`, so `parse_chord` reads it back.
+pub fn chord_spec(c: Chord) -> str {
+    let s = ""
+    if c.cmd { s.push("Cmd+") }
+    if c.ctrl { s.push("Ctrl+") }
+    if c.alt { s.push("Alt+") }
+    if c.shift { s.push("Shift+") }
+    let key = match c.key {
+        .Up => "Up"
+        .Down => "Down"
+        .Left => "Left"
+        .Right => "Right"
+        .Enter => "Return"
+        .Escape => "Escape"
+        .Tab => "Tab"
+        .Space => "Space"
+        .Home => "Home"
+        .End => "End"
+        .PageUp => "PgUp"
+        .PageDown => "PgDown"
+        .Backspace => "Backspace"
+        .Delete => "Delete"
+        .Insert => "Insert"
+        .F { n } => "F${n}"
+        .Char { ch } => if ch == 32u32 { "Space" } else { key_label(c.key, false) }
+        .Hotkey { .. } => ""
+    }
+    s.push(key)
+    s
+}
+
+/// A binding's chords as the `keys` setting writes them, separated by spaces.
+pub fn keys_spec(keys: [Chord]) -> str {
+    let parts: Vec<str> = []
+    for c in keys {
+        parts.push(chord_spec(c))
+    }
+    std.text.join(parts, " ")
+}

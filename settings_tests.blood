@@ -428,3 +428,26 @@ test "the file counts as changed once it is written again" {
         assert noticed
     }
 }
+
+test "a new shortcut replaces the old ones and keeps everything else" {
+    provide { std.sys.MemFs } {
+        put(FILE, "{ \"keys\": { \"command\": { \"x\": \"y\" }, \"terminal\": { \"Mod+P\": \"search\", \"F5\": \"new-shell\" } }, \"theme\": \"light\" }")?
+        write_shortcut(FILE, "search", ["Cmd+K"], "Cmd+Shift+F")?
+        let root = std.json.Value.parse(std.sys.Fs.read_text(FILE)?)?
+        assert text_of(root, "theme") == "light"
+        assert root.get_view("keys") is .Some(keys) && keys.get_view("command") is .Some(_)
+        let s = load_settings(FILE)
+        assert s.keys == [
+            KeyOverride { spec: "F5", action: .Some("new-shell") },
+            KeyOverride { spec: "Cmd+K", action: .None },
+            KeyOverride { spec: "Cmd+Shift+F", action: .Some("search") },
+        ]
+    }
+}
+
+test "a shortcut can be written to a file that has none" {
+    provide { std.sys.MemFs } {
+        write_shortcut(FILE, "hosts", [], "F2")?
+        assert load_settings(FILE).keys == [KeyOverride { spec: "F2", action: .Some("hosts") }]
+    }
+}

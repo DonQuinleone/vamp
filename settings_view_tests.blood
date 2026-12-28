@@ -1,0 +1,56 @@
+namespace vamp
+
+const VIEW_FILE: str = "/home/ada/.config/vamp/settings.json"
+
+priv fn key_event(key: ui.KeyIn, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods, time_ns: 0u64 }
+}
+
+test "a change in the view is written and keeps the other settings" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/ada/.config/vamp")?
+        std.sys.write_text(VIEW_FILE, "{ \"font\": \"Hack\", \"blur\": true }\n")?
+        let app = App { settings_file: VIEW_FILE }
+        app.settings = load_settings(VIEW_FILE)
+        settings_msg(mut app, .Put { key: "blur", value: std.json.Value.Bool { value: false } })
+        settings_msg(mut app, .Put { key: "transparency", value: std.json.Value.from_u64(10u64) })
+        settings_msg(mut app, .Put { key: "transparency", value: std.json.Value.from_u64(20u64) })
+        write_settings_view(mut app)
+        let s = load_settings(VIEW_FILE)
+        assert !s.blur && s.transparency == 20u64 && s.font == "Hack"
+        assert app.settings_view.writes.is_empty() && app.settings_checked == 0u64
+    }
+}
+
+test "pressed keys become the new shortcut and Esc gives up" {
+    let mac = Keymap.builtin("standard", true)
+    let s = SettingsView { shown: true }
+    s.update(Settings {}, mac, .Rebind("search"))
+    s.update(Settings {}, mac, .Key(key_event(.Char { ch: 'f' }, ui.Mods { cmd: true, shift: true })))
+    assert s.rebinding.is_empty() && s.rebinds.len() == 1u64
+    assert s.rebinds[0].spec == "Cmd+Shift+F" && s.rebinds[0].old == ["Cmd+K"]
+    s.update(Settings {}, mac, .Rebind("hosts"))
+    s.update(Settings {}, mac, .Key(key_event(.Escape, ui.Mods {})))
+    assert s.rebinding.is_empty() && s.rebinds.len() == 1u64 && s.shown
+    s.update(Settings {}, mac, .Key(key_event(.Escape, ui.Mods {})))
+    assert !s.shown
+}
+
+test "a macro is added, renamed in place, and never doubled" {
+    let list = [Macro { name: "Bank", command: "pass bank" }, Macro { name: "Mail", command: "pass mail" }]
+    let added = macros_with(list, .None, Macro { name: "Wiki", command: "pass wiki" }) ?? []
+    assert added.len() == 3u64 && added[2].name == "Wiki"
+    let renamed = macros_with(list, .Some(0u64), Macro { name: "Savings", command: "pass bank" }) ?? []
+    assert renamed.len() == 2u64 && renamed[0].name == "Savings" && renamed[1].name == "Mail"
+    assert macros_with(list, .None, Macro { name: "Mail", command: "other" }) is .None
+    assert macros_with(list, .Some(0u64), Macro { name: "Mail", command: "other" }) is .None
+}
+
+test "host sources go back to JSON as they were read" {
+    let sources: Vec<hosts.Source> = [.SshConfig, .KnownHosts, .Ansible("~/infra"), .Terraform(""), .Tailscale, .NetBird, .Coder, .Command { name: "Lab", command: "lab-hosts" }]
+    for src in sources {
+        assert hosts.Source.from_json(source_json(src)) == .Some(src.clone())
+    }
+    assert drafted_source(7u64, "", "", "lab-hosts") is .None
+    assert drafted_source(2u64, " ~/infra ", "", "") == .Some(hosts.Source.Ansible("~/infra"))
+}
