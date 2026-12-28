@@ -2,6 +2,9 @@ namespace vamp
 
 pub enum Msg {
     Event { id: u64, e: ui.InputEvent }
+    PaletteKey(ui.InputEvent)
+    PaletteChoose(u64)
+    PaletteClose
     Pick(Row)
     PtyReady(u64)
     Resized(ui.WindowInfo)
@@ -37,11 +40,17 @@ pub struct App {
     pub side_w: f32 = SIDE_W
     pub look: Look = Look {}
     pub theme: ui.terminal.Theme = ui.terminal.Theme.dark()
+    pub theme_name: str = ""
     /// Actions only `ui.Cmds` can carry out, such as quitting.
     pub later: Vec<str> = []
     pub layouts: Vec<Layout> = []
     /// Shows only the terminal in front, whatever it was split with.
     pub zoomed: bool = false
+    pub palette: Option<Palette> = .None
+    /// A palette waiting for `run` to fill it from the file system or other programs.
+    pub fill: Option<PaletteKind> = .None
+    pub hosts: Vec<hosts.Host> = []
+    pub tools: Vec<Tool> = []
 }
 
 fn term_key(id: u64) -> str { "term-${id}" }
@@ -77,6 +86,7 @@ const SHOT_SETTLE_NS: u64 = 1_500_000_000u64
 
 pub fn run(opts: Options) -> u8 needs {
     ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio,
+    std.sys.Fs, std.sys.Process,
 } {
     let r = if opts.screenshot is .Some(_) {
         ui.app.Runner.open_headless<ui.app.Main, Msg>()
@@ -95,6 +105,7 @@ pub fn run(opts: Options) -> u8 needs {
     }
     if theme_named("Vamp Dark") is .Some(t) {
         app.theme = t.clone()
+        app.theme_name = "Vamp Dark"
     }
     app.look = Look.from_theme(app.theme)
     let sessions = Sessions {}
@@ -129,6 +140,11 @@ pub fn run(opts: Options) -> u8 needs {
                     }
                 }
             }
+            changed = true
+        }
+        if app.fill is .Some(kind) {
+            app.fill = .None
+            fill_palette(mut app, kind)
             changed = true
         }
         if carry_out(mut app, mut sessions) || changed || app.out.len() > 0 {
@@ -285,6 +301,7 @@ fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
 fn draw(_id: ui.app.Main, app: App, mut v: ui.View<Msg>) {
     let l = app.look
     let root = v.style(ui.Style { bg: .Some(l.bg) })
+    v.stack("window", ui.Box.fill()) { mut v =>
     v.row("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         if app.sidebar {
             draw_sidebar(app, mut v)
@@ -302,6 +319,55 @@ fn draw(_id: ui.app.Main, app: App, mut v: ui.View<Msg>) {
                 }
             }
             .None => v.stack("empty", ui.Box.fill()) { mut v => v.decorative() }
+        }
+    }
+    if app.palette is .Some(p) {
+        draw_palette(app, p, mut v)
+    }
+    }
+}
+
+const PALETTE_W: f32 = 560.0
+const PALETTE_ROWS: u64 = 12u64
+
+fn draw_palette(app: App, p: Palette, mut v: ui.View<Msg>) {
+    let l = app.look
+    let veil = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0u32, 0.45)), pad: ui.Insets.xy(0.0, 80.0) })
+    let card = v.style(ui.Style { bg: .Some(l.side), radius: 10.0, border_w: 1.0, border: .Some(l.line), pad: ui.Insets.xy(8.0, 8.0) })
+    let field = v.style(ui.Style { bg: .Some(l.bg), radius: 6.0, pad: ui.Insets.xy(10.0, 8.0) })
+    let row = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, hover_bg: .Some(l.row_hover) })
+    let row_on = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, bg: .Some(l.row_on) })
+    let text = label_style(mut v, l.text, 14.0, ui.FACE_REGULAR)
+    let hint = label_style(mut v, l.quiet, 14.0, ui.FACE_REGULAR)
+    let name = label_style(mut v, l.text, 13.0, ui.FACE_MEDIUM)
+    let detail = label_style(mut v, l.quiet, 12.0, ui.FACE_REGULAR)
+    let shown = p.shown()
+    let first = if p.selected >= PALETTE_ROWS { p.selected + 1u64 - PALETTE_ROWS } else { 0u64 }
+    v.col("palette", ui.Box { w: .Fill, h: .Fill, align: .Center, style: veil }) { mut v =>
+        v.on_click(.PaletteClose)
+        v.col("card", ui.Box { w: .Fixed(PALETTE_W), gap: 4.0, style: card }) { mut v =>
+            v.on_input { move e =>
+                match e.kind {
+                    .Key { .. } | .Text { .. } => .Send(.PaletteKey(e))
+                    _ => .Pass
+                }
+            }
+            v.row("field", ui.Box { style: field }) { mut v =>
+                if p.query.is_empty() {
+                    v.text("q", p.title, hint)
+                } else {
+                    v.text("q", "${p.query}▏", text)
+                }
+            }
+            for k in first..std.num.min(first + PALETTE_ROWS, shown.len()) {
+                let it = p.items[shown[k]]
+                v.row_ix(k, ui.Box { align: .Center, gap: 10.0, style: if k == p.selected { row_on } else { row } }) { mut v =>
+                    v.on_click(.PaletteChoose(k))
+                    v.text("label", it.label, name)
+                    v.spacer("gap", .Fill, .Fixed(0.0))
+                    v.text("detail", it.detail, detail)
+                }
+            }
         }
     }
 }
@@ -459,6 +525,11 @@ fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock
                 app.terms[i].tick(now, mut app.out)
             }
         }
+        .PaletteKey(e) => palette_key(mut app, e, now)
+        .PaletteChoose(k) => {
+            choose_at(mut app, k, now)
+        }
+        .PaletteClose => close_palette(mut app, now)
         .Close => cmds.quit()
     }
     for a in std.mem.take(mut app.later) {
@@ -468,9 +539,13 @@ fn on(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock
             _ => {}
         }
     }
+    if app.focus_pending && app.palette is .Some(_) {
+        cmds.focus(ui.Id.root().child("window").child("palette").child("card"))
+        app.focus_pending = false
+    }
     if app.focus_pending {
         if app.ws.front() is .Some(id) {
-            let at = ui.Id.root().child("root")
+            let at = ui.Id.root().child("window").child("root")
             if !app.zoomed {
                 if front_layout(app) is .Some(li) {
                     for k in app.layouts[li].path_to(id) {
@@ -560,6 +635,17 @@ fn act(mut app: App, action: str, now: u64) {
             app.ws.new_project("Project ${app.ws.projects.len() + 1u64}", "")
             new_terminal(mut app, .None, now)
         }
+        "search" => open_palette(mut app, .Search, now)
+        "hosts" => open_palette(mut app, .Hosts, now)
+        "new-tool" => open_palette(mut app, .Tools, now)
+        "shortcuts" => open_palette(mut app, .Shortcuts, now)
+        "rename" => {
+            if front_index(app) is .Some(i) {
+                app.palette = .Some(Palette { kind: .Rename, title: "Name this terminal", query: app.terms[i].name.clone() })
+                app.focus_pending = true
+            }
+        }
+        "themes" => open_palette(mut app, .Themes, now)
         "split-right" => split(mut app, false, now)
         "split-down" => split(mut app, true, now)
         "go-left" => go(mut app, .Left, now)
@@ -586,7 +672,7 @@ fn act(mut app: App, action: str, now: u64) {
         }
         "previous-command" => to_front(mut app, .JumpPrompt(-1i64), now)
         "next-command" => to_front(mut app, .JumpPrompt(1i64), now)
-        "search" => to_front(mut app, .OpenFind, now)
+        "find" => to_front(mut app, .OpenFind, now)
         "page-up" => scroll(mut app, -1i64, true, now)
         "page-down" => scroll(mut app, 1i64, true, now)
         "top" => scroll(mut app, -1_000_000i64, false, now)
@@ -795,5 +881,286 @@ fn measure(sh: ui.Window, size: f32) -> ui.terminal.CellMetrics needs { ui.Windo
             }
         }
         .None => ui.terminal.CellMetrics { cell_w, ..base }
+    }
+}
+
+/// How an action is named in Cmd+K and the shortcut list.
+fn action_label(action: str) -> str {
+    match action {
+        "new-shell" => "New terminal"
+        "new-tool" => "New AI terminal"
+        "hosts" => "Connect to a host"
+        "new-project" => "New project"
+        "rename" => "Rename terminal"
+        "close-terminal" => "Close terminal"
+        "split-right" => "Split right"
+        "split-down" => "Split down"
+        "zoom-split" => "Zoom split"
+        "toggle-projects" => "Show or hide the project list"
+        "compact-projects" => "Compact project list"
+        "collapse-project" => "Collapse or expand project"
+        "next-terminal" => "Next terminal"
+        "previous-terminal" => "Previous terminal"
+        "next-project" => "Next project"
+        "previous-project" => "Previous project"
+        "previous-command" => "Previous command"
+        "next-command" => "Next command"
+        "copy" => "Copy"
+        "copy-with-command" => "Copy with command"
+        "paste" => "Paste"
+        "commands" => "List commands"
+        "links" => "List links"
+        "search" => "Find anything"
+        "shortcuts" => "See every shortcut"
+        "settings" => "Settings"
+        "themes" => "Choose a theme"
+        "bigger" => "Bigger text"
+        "smaller" => "Smaller text"
+        "normal-size" => "Normal text"
+        "full-screen" => "Full screen"
+        "quit" => "Quit"
+        _ => ""
+    }
+}
+
+fn action_items(app: App) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let seen: Vec<str> = []
+    for b in app.keymap.bindings {
+        let name = action_label(b.action)
+        if name.is_empty() || seen.contains(b.action) {
+            continue
+        }
+        seen.push(b.action.clone())
+        items.push(Item { label: name, detail: keys_label(b.keys.view_of(), app.mac), value: "act:${b.action}" })
+    }
+    if !seen.contains("themes") {
+        items.push(Item { label: "Choose a theme", value: "act:themes" })
+    }
+    items
+}
+
+fn terminal_items(app: App) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for p in app.ws.projects {
+        for i in 0..p.terms.len() {
+            if find(app, p.terms[i]) is .Some(ti) {
+                items.push(Item { label: app.terms[ti].label(app.home), detail: "${p.name} ${i + 1u64}", value: "term:${p.terms[i]}" })
+            }
+        }
+    }
+    items
+}
+
+fn host_items(app: App) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for h in app.hosts {
+        items.push(Item { label: h.name.clone(), detail: h.origin(), value: "host:${h.target}" })
+    }
+    items
+}
+
+fn tool_items(app: App) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for t in app.tools {
+        items.push(Item { label: t.name.clone(), detail: t.command.clone(), value: "tool:${t.command}" })
+    }
+    items
+}
+
+fn open_palette(mut app: App, kind: PaletteKind, now: u64) {
+    let title = match kind {
+        .Search => "Find a terminal, host or action"
+        .Hosts => "Connect to user@host:port, or choose a host"
+        .Themes => "Choose a theme"
+        .Tools => "Start an AI tool"
+        .Shortcuts => "Every shortcut"
+        .Links => "Open a link"
+        .Commands => "Find a command"
+        .Rename => ""
+    }
+    let before = match kind {
+        .Themes => app.theme_name.clone()
+        _ => ""
+    }
+    app.palette = .Some(Palette { kind, title, before })
+    app.focus_pending = true
+    match kind {
+        .Search | .Hosts | .Tools => app.fill = .Some(kind)
+        _ => refill(mut app)
+    }
+}
+
+/// Fills the open palette from what the app already knows.
+fn refill(mut app: App) {
+    let kind = match app.palette {
+        .Some(p) => p.kind
+        .None => return
+    }
+    let items: Vec<Item> = match kind {
+        .Search => {
+            let all = terminal_items(app)
+            all.append_move(move host_items(app))
+            all.append_move(move tool_items(app))
+            all.append_move(move action_items(app))
+            all
+        }
+        .Hosts => host_items(app)
+        .Tools => tool_items(app)
+        .Shortcuts => action_items(app)
+        .Themes => {
+            let out: Vec<Item> = []
+            for name in theme_names() {
+                out.push(Item { label: name.clone(), value: "theme:${name}" })
+            }
+            out
+        }
+        _ => []
+    }
+    if app.palette is .Some(_) {
+        let p = std.mem.take(mut app.palette) ?? Palette { kind }
+        p.items = move items
+        if kind == .Themes {
+            for i in 0..p.items.len() {
+                if p.items[i].label == app.theme_name {
+                    p.selected = i
+                }
+            }
+        }
+        app.palette = .Some(move p)
+    }
+}
+
+/// Reads hosts and installed tools, which needs the file system and other programs.
+fn fill_palette(mut app: App, kind: PaletteKind) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if kind == .Search || kind == .Hosts {
+        let sources: Vec<hosts.Source> = [.SshConfig, .KnownHosts]
+        app.hosts = hosts.merge(hosts.read_all(sources.view_of()).view_of())
+    }
+    if kind == .Search || kind == .Tools {
+        app.tools = merge([], installed(std.sys.Env.var("PATH") ?? "").view_of())
+    }
+    refill(mut app)
+}
+
+fn close_palette(mut app: App, now: u64) {
+    if app.palette is .Some(p) {
+        if p.kind == .Themes && !p.before.is_empty() {
+            set_theme(mut app, p.before, now)
+        }
+    }
+    app.palette = .None
+    app.focus_pending = true
+}
+
+fn palette_key(mut app: App, e: ui.InputEvent, now: u64) {
+    let .Some(p) = std.mem.take(mut app.palette) else { return }
+    let p = p
+    let choose = false
+    let close = false
+    match e.kind {
+        .Text { text } => p.type_text(text)
+        .Key { key, .. } => {
+            match key {
+                .Escape => close = true
+                .Enter => choose = true
+                .Up => p.move_by(-1i64)
+                .Down => p.move_by(1i64)
+                .PageUp => p.move_by(-10i64)
+                .PageDown => p.move_by(10i64)
+                .Backspace => p.backspace()
+                .Space => p.type_text(" ")
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let kind = p.kind
+    let selected = p.selected
+    app.palette = .Some(move p)
+    if close {
+        close_palette(mut app, now)
+    } else if choose {
+        choose_at(mut app, selected, now)
+    } else if kind == .Themes {
+        if app.palette is .Some(p) {
+            if p.current() is .Some(it) {
+                set_theme(mut app, it.label, now)
+            }
+        }
+    }
+}
+
+fn choose_at(mut app: App, k: u64, now: u64) {
+    let .Some(p) = std.mem.take(mut app.palette) else { return }
+    app.focus_pending = true
+    if p.kind == .Rename {
+        if front_index(app) is .Some(i) {
+            app.terms[i].name = p.query.trim().clone()
+        }
+        return
+    }
+    let shown = p.shown()
+    let value = match shown.get_cloned(k) {
+        .Some(i) => p.items[i].value.clone()
+        .None => ""
+    }
+    if value.is_empty() && p.kind == .Hosts {
+        if hosts.parse_target(p.query) is .Some(h) {
+            connect(mut app, h.target, now)
+        }
+        return
+    }
+    if value.starts_with("term:") {
+        app.ws.select_id(std.num.parse_u64(value[5..value.len()]) ?? 0u64)
+        shown_changed(mut app, now)
+    } else if value.starts_with("host:") {
+        connect(mut app, value[5..value.len()].clone(), now)
+    } else if value.starts_with("tool:") {
+        new_terminal(mut app, .Some(value[5..value.len()].clone()), now)
+        if front_index(app) is .Some(i) {
+            app.terms[i].watch = Watch.new(.Tool, true)
+        }
+    } else if value.starts_with("theme:") {
+        set_theme(mut app, value[6..value.len()].clone(), now)
+    } else if value.starts_with("act:") {
+        act(mut app, value[4..value.len()].clone(), now)
+    }
+}
+
+/// Single-quotes a word for `sh -c`, so a host name can never run anything.
+fn quoted(word: str) -> str {
+    let out = "'"
+    for ch in word.chars() {
+        if ch == std.text.Char(39u32) {
+            out.push("'\\''")
+        } else {
+            out.push_char(ch)
+        }
+    }
+    out.push("'")
+    out
+}
+
+fn connect(mut app: App, target: str, now: u64) {
+    let line = "exec ssh"
+    for w in hosts.ssh_args(target) {
+        line.push(" ")
+        line.push(quoted(w))
+    }
+    new_terminal(mut app, .Some(line), now)
+    if front_index(app) is .Some(i) {
+        app.terms[i].name = target.clone()
+    }
+}
+
+fn set_theme(mut app: App, name: str, now: u64) {
+    let .Some(t) = theme_named(name) else { return }
+    app.theme_name = name.clone()
+    app.theme = t.clone()
+    app.look = Look.from_theme(app.theme)
+    let kind = background_kind(app.theme.bg)
+    for i in 0..app.terms.len() {
+        app.terms[i].pane.set_custom_theme(app.theme.clone(), kind)
     }
 }

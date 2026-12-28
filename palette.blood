@@ -1,0 +1,88 @@
+namespace vamp
+
+@derive(Copy, Eq, Show)
+pub enum PaletteKind {
+    /// Cmd+K: every terminal in every project.
+    Search
+    Hosts
+    Themes
+    Tools
+    Shortcuts
+    Links
+    Commands
+    /// A single line of text, such as a new name.
+    Rename
+}
+
+pub struct Item {
+    pub label: str
+    pub detail: str = ""
+    /// What choosing it does, read by the app: a terminal id, a theme name, a command and so on.
+    pub value: str = ""
+}
+
+pub struct Palette {
+    pub kind: PaletteKind
+    pub title: str = ""
+    pub query: str = ""
+    pub items: Vec<Item> = []
+    /// Index into `shown()`.
+    pub selected: u64 = 0u64
+    /// For the theme menu: the theme to go back to if the menu is dismissed.
+    pub before: str = ""
+}
+
+/// Whether every word of the query appears in the label or the detail, ignoring case.
+pub fn Item.matches(it: Item, query: str) -> bool {
+    let hay = std.text.ascii_lower_str("${it.label} ${it.detail}")
+    for word in std.text.ascii_lower_str(query).split(" ") {
+        if !word.is_empty() && !hay.contains(word) {
+            return false
+        }
+    }
+    true
+}
+
+/// The indices of the items that match the query, in their own order.
+pub fn Palette.shown(p: Palette) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if p.kind == .Rename {
+        return out
+    }
+    for i in 0..p.items.len() {
+        if p.items[i].matches(p.query) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+pub fn Palette.current(p: Palette) -> Option<Item> {
+    let shown = p.shown()
+    let .Some(i) = shown.get_cloned(p.selected) else { return .None }
+    p.items.get_cloned(i)
+}
+
+pub fn Palette.move_by(mut p: Palette, by: i64) {
+    let n = p.shown().len()
+    if n == 0 {
+        p.selected = 0u64
+        return
+    }
+    let at = p.selected.to_i64() + by
+    p.selected = std.num.clamp(at, 0i64, n.to_i64() - 1i64).to_u64()
+}
+
+pub fn Palette.type_text(mut p: Palette, text: str) {
+    p.query.push(text)
+    p.selected = 0u64
+}
+
+pub fn Palette.backspace(mut p: Palette) {
+    if p.query.is_empty() {
+        return
+    }
+    let end = std.text.char_start_before(p.query, p.query.len())
+    p.query = p.query[0..end].clone()
+    p.selected = 0u64
+}
