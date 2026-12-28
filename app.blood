@@ -283,6 +283,10 @@ fn shown_changed(mut app: App, now: u64) {
         if shown != app.terms[i].watch.shown {
             app.terms[i].watch = app.terms[i].watch.step(.Shown(shown), ms)
         }
+        let focused = app.ws.front() == .Some(app.terms[i].id)
+        if focused != app.terms[i].pane.focused {
+            app.terms[i].input(.Focus(focused), now, mut app.out)
+        }
     }
     app.focus_pending = true
 }
@@ -544,8 +548,20 @@ fn draw_palette(app: App, p: Palette, mut v: ui.View<Msg>) {
 
 fn draw_term(app: App, id: u64, b: ui.Box, mut v: ui.View<Msg>) {
     let .Some(i) = find(app, id) else { return }
+    let framed = app.ws.front() == .Some(id) && !app.zoomed && match layout_of(app, id) {
+        .Some(l) => app.layouts[l].ids().len() > 1
+        .None => false
+    }
     v.stack(term_key(id), b) { mut v =>
         ui.terminal.view_pane(app.terms[i].pane, mut v)
+        if framed {
+            let colour = match app.ws.project() {
+                .Some(p) => project_colour(p.colour)
+                .None => app.look.accent
+            }
+            let frame = v.style(ui.Style { border_w: 2.0, border: .Some(colour), overlay: true })
+            v.rect("frame", ui.Box { w: .Fill, h: .Fill, style: frame })
+        }
     }
     v.on_input { move e => .Send(.Event { id, e }) }
 }
