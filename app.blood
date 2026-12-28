@@ -89,6 +89,10 @@ pub struct App {
     /// An action that runs once its keys have been held for a second, and when.
     pub hold: str = ""
     pub hold_at: u64 = 0u64
+    /// The window's size when it opens, from the last session.
+    pub open_w: f32 = 960.0
+    pub open_h: f32 = 600.0
+    pub glass_on: bool = false
 }
 
 fn term_key(id: u64) -> str { "term-${id}" }
@@ -149,7 +153,7 @@ pub fn run(opts: Options) -> u8 needs {
     app.settings_file = settings_path()
     app.settings_stamp = modified(app.settings_file)
     apply_settings(mut app, load_settings(app.settings_file), std.sys.Clock.now())
-    app.look = Look.from_theme(app.theme)
+    app.look = see_through(Look.from_theme(app.theme), app.settings)
     let sessions = Sessions {}
     let first = true
     let keys_pressed = false
@@ -247,6 +251,7 @@ fn new_terminal(mut app: App, move command: Option<str>, now: u64) {
     let size = app.metrics.grid_for(w, h)
     let t = Term.new(id, app.metrics, app.font_size, cwd, size, app.theme.clone())
     t.command = command.clone()
+    dress(app.settings, mut t, now)
     app.terms.push(move t)
     app.ws.add(id)
     app.out.push(.Spawn { id, cwd: cwd.clone(), size, command })
@@ -354,7 +359,7 @@ fn front_index(app: App) -> Option<u64> {
 
 fn shell(app: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window_with(ui.app.MAIN, "Vamp", ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.Size { w: 960.0, h: 600.0 }, min: .Some(ui.Size { w: 320.0, h: 200.0 }) },
+        kind: .Standard { initial_size: ui.Size { w: app.open_w, h: app.open_h }, min: .Some(ui.Size { w: 320.0, h: 200.0 }) },
     })
     sh.on_change { info => .Resized(info) }
     sh.on_quit(.Close)
@@ -857,6 +862,7 @@ fn act(mut app: App, action: str, now: u64) {
         }
         "shortcuts" => open_palette(mut app, .Shortcuts, now)
         "links" => open_palette(mut app, .Links, now)
+        "commands" => open_palette(mut app, .Commands, now)
         "rename" => {
             if front_index(app) is .Some(i) {
                 app.palette = .Some(Palette { kind: .Rename, title: "Name this terminal", query: app.terms[i].name.clone() })
@@ -1119,6 +1125,12 @@ fn window_work(mut app: App, mut sessions: Sessions, mut sh: ui.Window) needs {
     if app.secret_until > 0 && std.sys.Clock.now() >= app.secret_until {
         clear_secret(mut app, mut sh)
     }
+    let glass = app.settings.transparency > 0 && app.settings.blur
+    if glass != app.glass_on {
+        let knobs = if glass { ui.GlassKnobs.glass(.Regular, 0.0) } else { ui.GlassKnobs.off() }
+        let _ = sh.set_glass(knobs)
+        app.glass_on = glass
+    }
     for i in 0..app.terms.len() {
         if app.terms[i].pane.has_pending_media_sync() {
             app.terms[i].pane.sync_gpu_media(mut sh)
@@ -1271,6 +1283,7 @@ fn refill(mut app: App) {
         .Tools => tool_items(app)
         .Shortcuts => action_items(app)
         .Links => link_items(app)
+        .Commands => command_items(app)
         .Confirm => {
             let lines = match app.held_paste {
                 .Some((_, text)) => line_count(text)
@@ -1393,6 +1406,13 @@ fn choose_at(mut app: App, k: u64, now: u64) {
         app.held_paste = .None
         return
     }
+    if value.starts_with("cmd:") {
+        if front_index(app) is .Some(i) {
+            let key = std.num.parse_u64(value[4..value.len()]) ?? 0u64
+            app.terms[i].commands.select_in(mut app.terms[i].pane, .To(key), false)
+        }
+        return
+    }
     if value.starts_with("term:") {
         app.ws.select_id(std.num.parse_u64(value[5..value.len()]) ?? 0u64)
         shown_changed(mut app, now)
@@ -1443,7 +1463,7 @@ fn set_theme(mut app: App, name: str, now: u64) {
     let .Some(t) = theme_named(name) else { return }
     app.theme_name = name.clone()
     app.theme = t.clone()
-    app.look = Look.from_theme(app.theme)
+    app.look = see_through(Look.from_theme(app.theme), app.settings)
     let kind = background_kind(app.theme.bg)
     for i in 0..app.terms.len() {
         app.terms[i].pane.set_custom_theme(app.theme.clone(), kind)
@@ -1514,6 +1534,12 @@ fn start(mut app: App, now: u64) needs { std.sys.Fs, std.sys.Env } {
     if r.sidebar.width is .Some(w) {
         app.side_w = std.f32.clamp(w, SIDE_MIN, SIDE_MAX)
     }
+    if r.window is .Some(win) {
+        if win.w >= 320.0 && win.h >= 200.0 && app.settings.window == "last" {
+            app.open_w = win.w
+            app.open_h = win.h
+        }
+    }
     let (w, h) = pane_size(app)
     let size = app.metrics.grid_for(w, h)
     for sp in r.spawns {
@@ -1521,6 +1547,7 @@ fn start(mut app: App, now: u64) needs { std.sys.Fs, std.sys.Env } {
         t.name = sp.name.clone()
         t.command = sp.command.clone()
         t.watch = Watch.new(sp.kind, false)
+        dress(app.settings, mut t, now)
         if !sp.history.is_empty() {
             t.feed(sp.history.view_of(), now, mut app.out)
         }
@@ -1579,6 +1606,10 @@ fn apply_settings(mut app: App, s: Settings, now: u64) {
         app.message_until = now + MESSAGE_NS * 3u64
     }
     app.settings = s.clone()
+    for i in 0..app.terms.len() {
+        dress(app.settings, mut app.terms[i], now)
+    }
+    app.look = see_through(Look.from_theme(app.theme), app.settings)
     resize_all(mut app, now)
 }
 
@@ -1735,4 +1766,52 @@ fn held(app: App, action: str) -> bool {
         "close-terminal" => app.settings.hold_to_close
         _ => false
     }
+}
+
+
+fn command_items(app: App) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let .Some(i) = front_index(app) else { return items }
+    let t = app.terms[i]
+    for run in t.commands.listed(t.pane.term, app.settings.newest_first) {
+        let detail = match run.status {
+            .Some(0i32) => "Done"
+            .Some(code) => "Failed (${code})"
+            .None => match run.finished { .Some(_) => "Done", .None => "Running" }
+        }
+        let label = if run.text.is_empty() { "(empty command)" } else { run.text.clone() }
+        items.push(Item { label, detail, value: "cmd:${run.key}" })
+    }
+    items
+}
+
+
+/// Applies the settings that belong to each terminal: cursor, Option as Alt and transparency.
+fn dress(s: Settings, mut t: Term, now: u64) {
+    t.pane.set_option_as_alt(match s.option_as_alt {
+        "left" => .Left
+        "right" => .Right
+        "both" => .Both
+        _ => .None
+    })
+    t.pane.cursor_blink_enabled = s.cursor_blink != "off"
+    t.pane.bg_alpha = 1.0 - s.transparency.to_f32() / 100.0
+    // vt has no default cursor shape, so Vamp sets one the way a program would; a program can still change it.
+    let steady = s.cursor_blink == "off"
+    let code: u64 = match s.cursor {
+        "underline" => if steady { 4 } else { 3 }
+        "bar" => if steady { 6 } else { 5 }
+        _ => if steady { 2 } else { 1 }
+    }
+    let ignored: Vec<Out> = []
+    t.feed(std.bytes.of_str("\x1b[${code} q").view_of(), now, mut ignored)
+}
+
+
+fn see_through(l: Look, s: Settings) -> Look {
+    if s.transparency == 0 {
+        return l
+    }
+    let a = 1.0 - s.transparency.to_f32() / 100.0
+    Look { bg: l.bg.with_alpha(a), side: l.side.with_alpha(a), ..l }
 }
