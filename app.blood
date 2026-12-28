@@ -93,6 +93,7 @@ pub struct App {
     pub open_w: f32 = 960.0
     pub open_h: f32 = 600.0
     pub glass_on: bool = false
+    pub open_settings: bool = false
 }
 
 fn term_key(id: u64) -> str { "term-${id}" }
@@ -869,6 +870,27 @@ fn act(mut app: App, action: str, now: u64) {
                 app.focus_pending = true
             }
         }
+        "rename-project" => {
+            if app.ws.project() is .Some(pr) {
+                app.palette = .Some(Palette { kind: .Rename, title: "Name this project", query: pr.name.clone(), before: "project" })
+                app.focus_pending = true
+            }
+        }
+        "project-folder" => {
+            if app.ws.project() is .Some(pr) {
+                app.palette = .Some(Palette { kind: .Rename, title: "Folder new terminals in this project open in", query: pr.folder.clone(), before: "folder" })
+                app.focus_pending = true
+            }
+        }
+        "project-colour" => {
+            let items: Vec<Item> = []
+            for c in 0..COLOUR_COUNT {
+                items.push(Item { label: colour_name(c), value: "colour:${c}" })
+            }
+            app.palette = .Some(Palette { kind: .Commands, title: "Colour this project", items })
+            app.focus_pending = true
+        }
+        "settings" => app.open_settings = true
         "themes" => open_palette(mut app, .Themes, now)
         "split-right" => split(mut app, false, now)
         "split-down" => split(mut app, true, now)
@@ -1184,6 +1206,9 @@ fn action_label(action: str) -> str {
         "search" => "Find anything"
         "shortcuts" => "See every shortcut"
         "settings" => "Settings"
+        "rename-project" => "Rename project"
+        "project-colour" => "Colour project"
+        "project-folder" => "Set project folder"
         "themes" => "Choose a theme"
         "bigger" => "Bigger text"
         "smaller" => "Smaller text"
@@ -1206,8 +1231,10 @@ fn action_items(app: App) -> Vec<Item> {
         seen.push(b.action.clone())
         items.push(Item { label: name, detail: keys_label(b.keys.view_of(), app.mac), value: "act:${b.action}" })
     }
-    if !seen.contains("themes") {
-        items.push(Item { label: "Choose a theme", value: "act:themes" })
+    for (action, label) in [("themes", "Choose a theme"), ("rename-project", "Rename project"), ("project-colour", "Colour project"), ("project-folder", "Set project folder"), ("settings", "Settings")] {
+        if !seen.contains(action) {
+            items.push(Item { label: label.clone(), value: "act:${action}" })
+        }
     }
     items
 }
@@ -1379,8 +1406,12 @@ fn choose_at(mut app: App, k: u64, now: u64) {
     let .Some(p) = std.mem.take(mut app.palette) else { return }
     app.focus_pending = true
     if p.kind == .Rename {
-        if front_index(app) is .Some(i) {
-            app.terms[i].name = p.query.trim().clone()
+        let text = p.query.trim().clone()
+        let k = app.ws.current
+        match p.before {
+            "project" => { if !text.is_empty() && k < app.ws.projects.len() { app.ws.projects[k].name = text } }
+            "folder" => { if k < app.ws.projects.len() { app.ws.projects[k].folder = text } }
+            _ => { if front_index(app) is .Some(i) { app.terms[i].name = text } }
         }
         return
     }
@@ -1404,6 +1435,13 @@ fn choose_at(mut app: App, k: u64, now: u64) {
             }
         }
         app.held_paste = .None
+        return
+    }
+    if value.starts_with("colour:") {
+        let k = app.ws.current
+        if k < app.ws.projects.len() {
+            app.ws.projects[k].colour = std.num.parse_u64(value[7..value.len()]) ?? 0u64
+        }
         return
     }
     if value.starts_with("cmd:") {
@@ -1616,6 +1654,15 @@ fn apply_settings(mut app: App, s: Settings, now: u64) {
 /// Reloads the settings when their file changes, and writes back a theme picked from the menu.
 fn watch_settings(mut app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
+    if app.open_settings {
+        app.open_settings = false
+        if !(std.sys.Fs.exists(app.settings_file) ?? false) {
+            let dir = std.path.parent(app.settings_file) ?? ""
+            std.sys.Fs.make_dir_all(dir) catch { _ => {} }
+            std.sys.write_text(app.settings_file, "{\n}\n") catch { _ => {} }
+        }
+        app.out.push(.Open("file://${app.settings_file}"))
+    }
     if !app.chosen_theme.is_empty() {
         write_theme(app.settings_file, app.chosen_theme, true) catch { _ => {} }
         app.chosen_theme = ""
