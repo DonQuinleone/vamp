@@ -1,29 +1,106 @@
 <p align="center"><img src="assets/logo/lockup.svg" alt="Vamp" width="320"></p>
 
-A keyboard-first terminal for macOS and Linux, written in [Blood](https://github.com/anomalyco/blood).
+<p align="center"><strong>The terminal emulator with a bite, written in Blood.</strong></p>
 
-## What it does
+<p align="center">
+  <a href="https://github.com/DonQuinleone/vamp/actions/workflows/check.yml"><img src="https://github.com/DonQuinleone/vamp/actions/workflows/check.yml/badge.svg" alt="Check"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-D90F2B" alt="MIT licence"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-4A0A17" alt="macOS and Linux">
+</p>
 
-- Projects, listed in a sidebar, each with its own terminals.
-- Splits, to run several shells side by side.
-- Command tracking: jump between the commands you ran and copy their output.
-- A hosts dialog for opening shells on your servers.
-- Terminals for AI tools such as Claude Code, Codex and OpenCode, with a status word showing what each is doing.
-- Themes.
-- Session restore, so projects and layouts come back when you reopen it.
+<p align="center"><img src="docs/images/dark.png" alt="Vamp with two projects in the sidebar, three split terminals and the status bar" width="860"></p>
 
-## Build
+Vamp keeps your shells in projects, remembers every command you ran, and puts your servers and AI coding tools one shortcut away. It runs on macOS and Linux and is written entirely in [Blood](https://github.com/anomalyco/blood), on Blood's own terminal emulator and GPU interface.
 
-Install Blood by following the instructions at https://github.com/anomalyco/blood. Vamp pins toolchain 0.0.26, which Blood downloads on first use.
+## Features
+
+- **Projects.** Group terminals into projects in the sidebar, each with its own colour and folder. Move them, collapse them, and jump to any of them by number.
+- **Splits.** Split a terminal side by side or one above the other, move between splits with the arrow keys, resize them and zoom one to fill the window. The split you're typing in is framed in its project's colour.
+- **Command tracking.** Jump back through the commands you ran, highlight one or several, and copy their output with or without the command line. It reads the marks modern shells send and falls back to watching what you type, so it works over SSH and in shells that send nothing.
+- **Find anything.** Cmd+K finds terminals, hosts, AI tools, macros and every action. Cmd+J lists the commands in a terminal and Cmd+L the links in it.
+- **Hosts.** Connect to servers from your SSH config, known hosts, Ansible inventories, Terraform state, Tailscale, NetBird, Coder or a command of your own.
+- **AI tools.** Start Claude Code, Codex, OpenCode, Gemini CLI, Aider and 18 more from the ones installed on your PATH. The sidebar shows whether each one is working, done or waiting for you.
+- **Macros.** Run a command and copy, type or run its output. Passwords can be copied as a secret, which is cleared from the clipboard after 45 seconds.
+- **Themes.** Vamp Dark, Vamp Light and 1,331 others, previewed as you move through the list.
+- **Restore.** Projects, terminals, splits and the window size come back when you open Vamp again.
+- **Safety.** Quitting and closing a terminal need the keys held for a second, and Vamp asks before pasting lines that would run as they arrive.
+
+<p align="center">
+  <img src="docs/images/palette.png" alt="The Cmd+K palette listing terminals, AI tools and actions" width="420">
+  <img src="docs/images/light.png" alt="Vamp Light with the focused split framed in orange" width="420">
+</p>
+
+## Install
+
+Vamp is built from source. Install Blood by following [its instructions](https://github.com/anomalyco/blood); Vamp pins toolchain 0.0.26, which Blood downloads on first use. Then:
 
 ```sh
-blood test
+git clone https://github.com/DonQuinleone/vamp.git
+cd vamp
 blood build --release -o build/vamp
-./build/vamp
 ```
 
-On macOS, `tools/bundle-macos.sh` builds `build/Vamp.app`. On Linux, `tools/install-linux.sh` installs the binary, the desktop entry and the icons under `~/.local`, or under `PREFIX` if you set it.
+On macOS, `tools/bundle-macos.sh` wraps the build in `build/Vamp.app`, which you can drag to Applications. On Linux, `tools/install-linux.sh` installs the binary, the desktop entry and the icons under `~/.local`, or under `PREFIX` if you set it.
+
+## Shortcuts
+
+Mod is Cmd on macOS and Ctrl+Shift on Linux. Cmd+? lists every shortcut, and the `keys` setting changes any of them.
+
+| Action | macOS | Linux |
+| --- | --- | --- |
+| Find anything | ⌘K | Ctrl+Shift+K |
+| New terminal | ⌘T | Ctrl+Shift+T |
+| New AI terminal | ⇧⌘T | Ctrl+Alt+Shift+T |
+| New project | ⌘N | Ctrl+Shift+N |
+| Split right, split down | ⌘D, ⇧⌘D | Ctrl+Shift+D, Ctrl+Alt+Shift+D |
+| Move between splits | ⌃⌘ and an arrow | Ctrl+Alt and an arrow |
+| Previous or next command | ⌘↑, ⌘↓ | Ctrl+Shift+Up, Ctrl+Shift+Down |
+| Copy output, with the command | ⌘C, ⇧⌘C | Ctrl+Shift+C, Ctrl+Alt+Shift+C |
+| List commands, links | ⌘J, ⌘L | Ctrl+Shift+J, Ctrl+Shift+L |
+| Connect to a host | ⌘O | Ctrl+Shift+O |
+| Next or previous terminal | ⌘], ⌘[ | Ctrl+Shift+Right, Ctrl+Shift+Left |
+| Show or hide the projects | ⌘B | Ctrl+Shift+B |
+| Settings | ⌘, | Ctrl+Shift+, |
+
+If you'd rather work from a prefix key, set `"keymap": "tmux"` to add tmux's Ctrl+B bindings.
+
+## Settings
+
+Settings live in `~/.config/vamp/settings.json`, or under `$XDG_CONFIG_HOME` if you set it. Cmd+, opens the file, and Vamp picks up changes within a second of you saving it. A value Vamp can't use keeps its default, and the status bar says why.
+
+```json
+{
+  "fontSize": 14,
+  "theme": "dark",
+  "darkTheme": "Vamp Dark",
+  "cursor": "bar",
+  "transparency": 15,
+  "opens": "terminals",
+  "hosts": [
+    { "from": "ssh-config" },
+    { "from": "ansible", "path": "~/infra" },
+    { "from": "tailscale" }
+  ],
+  "macros": [
+    { "name": "Bank password", "command": "pass show bank", "then": "secret" }
+  ],
+  "keys": {
+    "terminal": { "F5": "macro:Bank password", "Mod+P": "search" }
+  }
+}
+```
+
+`opens` chooses what comes back at start-up: `home` for one terminal, `projects` for the projects alone, `terminals` for projects with their terminals and splits, or `chosen` for the `startProjects` you list. A macro's `then` is `copy`, `secret`, `type`, `here` to run the command in this terminal, or `open` to run it in a new one.
+
+## Development
+
+```sh
+blood check   # type-check every file
+blood test    # run the tests
+```
+
+The app is a set of small Blood modules: `projects`, `panes`, `keymap`, `commands`, `hosts`, `themes`, `tools`, `settings` and `restore` hold the logic, each with its own tests, and `app.blood` draws the window and handles input. `build/vamp --screenshot out.png --keys "Mod+T,Mod+D"` renders the window without showing it, which is how the screenshots above were made. Planned work is in the [issues](https://github.com/DonQuinleone/vamp/issues).
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The theme colours come from [iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes), under its own licence in `themes/`.
