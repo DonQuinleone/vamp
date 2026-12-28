@@ -90,11 +90,11 @@ test "an empty object gives the defaults with no problems" {
 
 test "a missing file, an empty file and a blank one mean the defaults" {
     provide { std.sys.MemFs } {
-        assert load(FILE).problems.is_empty()
+        assert load_settings(FILE).problems.is_empty()
         put(FILE, "")?
-        assert load(FILE).problems.is_empty()
+        assert load_settings(FILE).problems.is_empty()
         put(FILE, "  \n")?
-        assert load(FILE).theme_mode == "system"
+        assert load_settings(FILE).theme_mode == "system"
     }
 }
 
@@ -217,7 +217,7 @@ test "text that is not JSON gives the defaults and one problem" {
 test "a file that cannot be parsed is reported by load" {
     provide { std.sys.MemFs } {
         put(FILE, "{ nope")?
-        let s = load(FILE)
+        let s = load_settings(FILE)
         assert s.problems.len() == 1 && s.keymap == "standard"
     }
 }
@@ -317,7 +317,7 @@ test "the path follows XDG_CONFIG_HOME, then the home folder" {
 test "load reads the file and load_default finds it" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/ada")])?) } {
         put(FILE, "{ \"cursor\": \"outline\" }")?
-        assert load(FILE).cursor == "outline"
+        assert load_settings(FILE).cursor == "outline"
         assert load_default().cursor == "outline"
     }
 }
@@ -330,7 +330,7 @@ test "writing one setting keeps the others" {
         let root = std.json.Value.parse(text)?
         assert text_of(root, "theme") == "dark" && text_of(root, "font") == "Hack"
         assert root.get_view("future") is .Some(f) && f.len() == 3u64
-        let s = load(FILE)
+        let s = load_settings(FILE)
         assert s.theme_mode == "dark" && s.font == "Hack"
         assert s.keys == [KeyOverride { spec: "Mod+P", action: .Some("search") }]
         assert text.contains("\"Mod+P\"") && text.contains("\"future\"")
@@ -340,9 +340,9 @@ test "writing one setting keeps the others" {
 test "writing a new key appends it and a new file is made with its folder" {
     provide { std.sys.MemFs } {
         write_setting(FILE, "blur", std.json.Value.Bool { value: false })?
-        assert !load(FILE).blur
+        assert !load_settings(FILE).blur
         write_setting(FILE, "keepRunning", std.json.Value.Bool { value: true })?
-        let s = load(FILE)
+        let s = load_settings(FILE)
         assert !s.blur && s.keep_running && s.problems.is_empty()
         assert !std.sys.Fs.exists("$FILE.tmp")?
     }
@@ -363,7 +363,7 @@ test "choosing a dark theme from a light window turns the mode dark" {
     provide { std.sys.MemFs } {
         put(FILE, "{ \"theme\": \"light\", \"font\": \"Hack\" }")?
         write_theme(FILE, "Dracula", false)?
-        let s = load(FILE)
+        let s = load_settings(FILE)
         assert s.problems.is_empty()
         assert s.dark_theme == "Dracula" && s.theme_mode == "dark" && s.font == "Hack"
         assert s.theme_name(false) == "Dracula"
@@ -373,7 +373,7 @@ test "choosing a dark theme from a light window turns the mode dark" {
 test "choosing a theme on the side that is in use leaves the mode alone" {
     provide { std.sys.MemFs } {
         write_theme(FILE, "Atom One Light", false)?
-        let s = load(FILE)
+        let s = load_settings(FILE)
         assert s.light_theme == "Atom One Light" && s.theme_mode == "system" && s.dark_theme == "Vamp Dark"
         assert s.theme_name(false) == "Atom One Light" && s.theme_name(true) == "Vamp Dark"
     }
@@ -382,7 +382,7 @@ test "choosing a theme on the side that is in use leaves the mode alone" {
 test "choosing a light theme while the system is dark turns the mode light" {
     provide { std.sys.MemFs } {
         write_theme(FILE, "Atom One Light", true)?
-        let s = load(FILE)
+        let s = load_settings(FILE)
         assert s.light_theme == "Atom One Light" && s.theme_mode == "light"
     }
 }
@@ -397,9 +397,9 @@ test "an unknown theme is refused and nothing is written" {
 test "a file written back reads the same" {
     provide { std.sys.MemFs } {
         put(FILE, GUIDE)?
-        let before = load(FILE)
+        let before = load_settings(FILE)
         write_setting(FILE, "font", std.json.Value.Str { value: "Hack Nerd Font" })?
-        let after = load(FILE)
+        let after = load_settings(FILE)
         assert after.problems.is_empty()
         assert after.keys == before.keys && after.host_sources == before.host_sources
         assert after.macros == before.macros && after.status_parts == before.status_parts
@@ -424,7 +424,7 @@ fn rewrite_is_noticed(path: str) -> bool needs { std.sys.Fs } {
     let first = modified(path)
     if first == 0i64 || changed_since(path, first) { return false }
     write_setting(path, "blur", std.json.Value.Bool { value: false }) catch { _ => return false }
-    changed_since(path, first) && !load(path).blur
+    changed_since(path, first) && !load_settings(path).blur
 }
 
 test "the file counts as changed once it is written again" {

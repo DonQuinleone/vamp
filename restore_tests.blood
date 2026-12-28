@@ -66,7 +66,7 @@ test "everything saved comes back out of the json" {
 test "a file written and read back restores the same session" {
     provide { std.sys.MemFs } {
         save(PATH, saved())?
-        let loaded = load(PATH)
+        let loaded = load_saved(PATH)
         assert loaded.readable
         let r = restore(loaded.saved, .Terminals, 1u64, "/home/u")
         assert r.workspace.projects.len() == 3u64
@@ -96,13 +96,13 @@ test "a save leaves no temporary file beside it" {
             names.push(e.name.clone())
         }
         assert names == ["projects.json"]
-        assert load(PATH).saved.projects.is_empty()
+        assert load_saved(PATH).saved.projects.is_empty()
     }
 }
 
 test "a missing file gives an empty session and may be written" {
     provide { std.sys.MemFs } {
-        let loaded = load(PATH)
+        let loaded = load_saved(PATH)
         assert loaded.readable
         assert loaded.saved.projects.is_empty()
         let r = restore(loaded.saved, .Terminals, 1u64, "/home/u")
@@ -118,15 +118,15 @@ test "a broken file gives an empty session and is not written over" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/home/u/.config/vamp")?
         std.sys.write_text(PATH, "{\"projects\": [ {\"name\": ")?
-        let loaded = load(PATH)
+        let loaded = load_saved(PATH)
         assert !loaded.readable
         assert loaded.saved.projects.is_empty()
         let r = open(PATH, HISTORY, .Terminals, 1u64, "/home/u")
         assert r.fresh && !r.readable
         std.sys.write_text(PATH, "[1, 2]")?
-        assert !load(PATH).readable
+        assert !load_saved(PATH).readable
         std.sys.write_text(PATH, "")?
-        assert !load(PATH).readable
+        assert !load_saved(PATH).readable
     }
 }
 

@@ -215,7 +215,7 @@ pub struct Loaded {
 }
 
 /// A missing or broken file gives an empty `Saved`.
-pub fn load(path: str) -> Loaded needs { std.sys.Fs } {
+pub fn load_saved(path: str) -> Loaded needs { std.sys.Fs } {
     let text = try { std.sys.Fs.read_text(path)? } catch { _ => return Loaded {} }
     if from_json(text) is .Some(s) {
         Loaded { saved: s }
@@ -260,11 +260,6 @@ pub enum Opens {
     Chosen(Vec<StartProject>)
 }
 
-pub struct StartProject {
-    pub name: str
-    pub colour: u64 = 0u64
-    pub folder: str = ""
-}
 
 /// The projects as "Projects I choose" is filled from.
 pub fn start_projects(ws: Workspace) -> Vec<StartProject> {
@@ -423,7 +418,7 @@ fn graft(l: SavedLayout, n: u64, depth: u64, ids: Map<u64, (u64, u64)>, mut seen
 
 /// Reads the file and the scrollback and restores them, in one go.
 pub fn open(path: str, history: str, opens: Opens, first_id: u64, home: str) -> Restored needs { std.sys.Fs } {
-    let loaded = load(path)
+    let loaded = load_saved(path)
     let r = restore(loaded.saved, opens, first_id, home)
     r.readable = loaded.readable
     r.read_history(history)
