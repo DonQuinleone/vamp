@@ -1,0 +1,275 @@
+namespace vamp
+
+const PATH: str = "/home/u/.config/vamp/projects.json"
+const HISTORY: str = "/home/u/.local/share/vamp/history"
+
+fn term(id: u64, cwd: str, name: str, command: Option<str>, kind: Kind) -> Term {
+    let t = Term.new(id, ui.terminal.CellMetrics.default_mono(), 14.0, cwd, vt.GridSize { rows: 24, cols: 80 }, ui.terminal.Theme.dark())
+    t.name = name.clone()
+    t.command = command.clone()
+    t.watch = Watch.new(kind, true)
+    t
+}
+
+/// Two projects: "Site" with terminals 7, 9 and 12 (9 and 12 split), "Notes" with terminal 20.
+fn session() -> (Workspace, Vec<Term>, Vec<Layout>) {
+    let w = Workspace.with_home("/home/u")
+    w.new_project("Site", "/srv/example.com")
+    w.add(7u64)
+    w.add(9u64)
+    w.add(12u64)
+    w.new_project("Notes", "/home/u/notes")
+    w.add(20u64)
+    w.projects[1].collapsed = true
+    let terms: Vec<Term> = [
+        term(7u64, "/srv/example.com", "Shell", .None, .Shell),
+        term(9u64, "/srv/example.com/web", "Editor", .Some("hx ."), .Shell),
+        term(12u64, "/srv/example.com/api", "Agent", .Some("claude"), .Tool),
+        term(20u64, "/home/u/notes", "Shell", .None, .Shell),
+    ]
+    let l = Layout.single(9u64)
+    l.split(9u64, 12u64, true)
+    l.grow(9u64, 0.2)
+    (w, terms, [l])
+}
+
+fn saved() -> Saved {
+    let (w, terms, layouts) = session()
+    snapshot(w, terms, layouts, SavedSidebar { shown: false, compact: true, width: .Some(210.0) }, .Some(SavedWindow { x: 40.0, y: 30.0, w: 1200.0, h: 800.0, maximised: true, full_screen: false }))
+}
+
+test "everything saved comes back out of the json" {
+    let s = saved()
+    let back = from_json(to_json(s)) ?? Saved {}
+    assert back.current == 2u64
+    assert back.projects.len() == 3u64
+    assert back.projects[1].name == "Site"
+    assert back.projects[1].folder == "/srv/example.com"
+    assert back.projects[1].collapsed
+    assert back.projects[1].terms.len() == 3u64
+    assert back.projects[1].terms[1].name == "Editor"
+    assert back.projects[1].terms[1].cwd == "/srv/example.com/web"
+    assert back.projects[1].terms[1].command == .Some("hx .")
+    assert back.projects[1].terms[2].kind == "tool"
+    assert back.projects[1].terms[0].command == .None
+    assert back.projects[2].open == 0u64
+    assert back.projects[1].open == 2u64
+    assert back.layouts.len() == 1u64
+    assert back.sidebar.compact
+    assert !back.sidebar.shown
+    assert back.sidebar.width == .Some(210.0)
+    let win = back.window ?? SavedWindow {}
+    assert win.w == 1200.0 && win.h == 800.0 && win.x == 40.0
+    assert win.maximised && !win.full_screen
+}
+
+test "a file written and read back restores the same session" {
+    provide { std.sys.MemFs } {
+        save(PATH, saved())?
+        let loaded = load(PATH)
+        assert loaded.readable
+        let r = restore(loaded.saved, .Terminals, 1u64, "/home/u")
+        assert r.workspace.projects.len() == 3u64
+        assert r.workspace.projects[1].name == "Site"
+        assert r.workspace.projects[1].terms == [1u64, 2u64, 3u64]
+        assert r.workspace.projects[2].terms == [4u64]
+        assert r.workspace.projects[1].colour == 1u64
+        assert r.workspace.projects[1].collapsed
+        assert r.workspace.current == 2u64
+        assert r.workspace.front() == .Some(4u64)
+        assert r.spawns.len() == 4u64
+        assert r.spawns[1].cwd == "/srv/example.com/web"
+        assert r.spawns[1].command == .Some("hx .")
+        assert r.spawns[2].kind == .Tool
+        assert r.spawns[1].project == 1u64
+        assert !r.fresh
+        assert r.sidebar.compact
+    }
+}
+
+test "a save leaves no temporary file beside it" {
+    provide { std.sys.MemFs } {
+        save(PATH, saved())?
+        save(PATH, Saved {})?
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list("/home/u/.config/vamp")? {
+            names.push(e.name.clone())
+        }
+        assert names == ["projects.json"]
+        assert load(PATH).saved.projects.is_empty()
+    }
+}
+
+test "a missing file gives an empty session and may be written" {
+    provide { std.sys.MemFs } {
+        let loaded = load(PATH)
+        assert loaded.readable
+        assert loaded.saved.projects.is_empty()
+        let r = restore(loaded.saved, .Terminals, 1u64, "/home/u")
+        assert r.fresh
+        assert r.spawns.is_empty()
+        assert r.workspace.projects.len() == 1u64
+        assert r.workspace.projects[0].name == "Home"
+        assert r.workspace.projects[0].folder == "/home/u"
+    }
+}
+
+test "a broken file gives an empty session and is not written over" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u/.config/vamp")?
+        std.sys.write_text(PATH, "{\"projects\": [ {\"name\": ")?
+        let loaded = load(PATH)
+        assert !loaded.readable
+        assert loaded.saved.projects.is_empty()
+        let r = open(PATH, HISTORY, .Terminals, 1u64, "/home/u")
+        assert r.fresh && !r.readable
+        std.sys.write_text(PATH, "[1, 2]")?
+        assert !load(PATH).readable
+        std.sys.write_text(PATH, "")?
+        assert !load(PATH).readable
+    }
+}
+
+test "fields that are missing take their defaults" {
+    let s = from_json("""
+        {"projects": [{"name": "Site", "terms": [{"id": 5, "name": "Shell"}]}], "current": 40}
+        """) ?? Saved {}
+    assert s.projects[0].terms[0].kind == "shell"
+    assert s.sidebar.shown
+    assert s.window.is_none()
+    let r = restore(s, .Terminals, 1u64, "/home/u")
+    assert r.workspace.current == 0u64
+    assert r.spawns[0].cwd == ""
+}
+
+test "terminals get fresh ids in order and the project keeps its front terminal" {
+    let r = restore(saved(), .Terminals, 100u64, "/home/u")
+    assert r.spawns.len() == 4u64
+    assert r.spawns[0].id == 100u64 && r.spawns[0].was == 7u64
+    assert r.spawns[3].id == 103u64 && r.spawns[3].was == 20u64
+    assert r.next_id == 104u64
+    assert r.workspace.projects[1].terms == [100u64, 101u64, 102u64]
+    assert r.workspace.projects[1].open == 2u64
+    assert r.workspace.locate(103u64) == .Some((2u64, 0u64))
+    assert r.workspace.locate(7u64) == .None
+}
+
+test "a terminal with no folder of its own opens in its project's" {
+    let s = Saved { projects: [SavedProject { name: "Site", folder: "/srv/example.com", terms: [SavedTerm { id: 1u64 }] }] }
+    let r = restore(s, .Terminals, 1u64, "/home/u")
+    assert r.spawns[0].cwd == "/srv/example.com"
+}
+
+test "layouts come back on the fresh ids with their shape and share" {
+    let r = restore(saved(), .Terminals, 100u64, "/home/u")
+    assert r.layouts.len() == 1u64
+    let l = r.layouts[0]
+    assert l.ids() == [101u64, 102u64]
+    assert l.nodes[l.root] == .Split { below: true, share: 0.7, a: 1u64, b: 2u64 }
+    assert l.contains(101u64) && !l.contains(9u64)
+}
+
+test "an unused arena slot is not saved" {
+    let l = Layout.single(1u64)
+    l.split(1u64, 2u64, false)
+    l.split(2u64, 3u64, true)
+    let _ = l.remove(2u64)
+    let packed = SavedLayout.of(l)
+    assert packed.nodes.len() == 3u64
+    let words = Saved { projects: [SavedProject { terms: [SavedTerm { id: 1u64 }, SavedTerm { id: 3u64 }] }], layouts: [packed] }
+    let r = restore(words, .Terminals, 10u64, "/")
+    assert r.layouts[0].ids() == [10u64, 11u64]
+}
+
+fn leaf(id: u64) -> SavedNode {
+    SavedNode { id }
+}
+
+fn pair(a: u64, b: u64) -> SavedLayout {
+    SavedLayout { root: 0u64, nodes: [SavedNode { split: true, a: 1u64, b: 2u64 }, SavedNode { id: a }, SavedNode { id: b }] }
+}
+
+test "a layout that cannot be trusted is dropped and the rest are kept" {
+    let loop_ = SavedLayout { root: 0u64, nodes: [SavedNode { split: true, a: 0u64, b: 1u64 }, leaf(1u64)] }
+    let stray = SavedLayout { root: 5u64, nodes: [leaf(1u64)] }
+    let s = Saved {
+        projects: [
+            SavedProject { name: "A", terms: [SavedTerm { id: 1u64 }, SavedTerm { id: 2u64 }, SavedTerm { id: 3u64 }] }
+            SavedProject { name: "B", terms: [SavedTerm { id: 4u64 }, SavedTerm { id: 5u64 }] }
+        ]
+        layouts: [pair(1u64, 99u64), loop_, stray, pair(1u64, 4u64), SavedLayout { root: 0u64, nodes: [leaf(1u64)] }, pair(2u64, 3u64), pair(3u64, 4u64)]
+    }
+    let r = restore(s, .Terminals, 1u64, "/")
+    assert r.layouts.len() == 1u64
+    assert r.layouts[0].ids() == [2u64, 3u64]
+}
+
+test "a share outside the range is brought back into it" {
+    let s = Saved {
+        projects: [SavedProject { terms: [SavedTerm { id: 1u64 }, SavedTerm { id: 2u64 }] }]
+        layouts: [SavedLayout { nodes: [SavedNode { split: true, share: 4.0, a: 1u64, b: 2u64 }, SavedNode { id: 1u64 }, SavedNode { id: 2u64 }] }]
+    }
+    let r = restore(s, .Terminals, 1u64, "/")
+    assert r.layouts[0].nodes[0] == .Split { below: false, share: 0.9, a: 1u64, b: 2u64 }
+}
+
+test "projects only keeps the projects, and home keeps one" {
+    let r = restore(saved(), .Projects, 1u64, "/home/u")
+    assert r.workspace.projects.len() == 3u64
+    assert r.workspace.projects[1].terms.is_empty()
+    assert r.workspace.projects[1].collapsed
+    assert r.spawns.is_empty() && r.layouts.is_empty()
+    assert r.fresh
+    let h = restore(saved(), .Home, 1u64, "/home/u")
+    assert h.workspace.projects.len() == 1u64
+    assert h.workspace.projects[0].name == "Home"
+    assert h.fresh
+    assert h.sidebar.compact
+}
+
+test "chosen projects are the list the user wrote" {
+    let list: Vec<StartProject> = [StartProject { name: "Site", colour: 11u64, folder: "/srv/example.com" }, StartProject { name: "Notes" }]
+    let r = restore(saved(), .Chosen(list), 1u64, "/home/u")
+    assert r.workspace.projects.len() == 2u64
+    assert r.workspace.projects[0].colour == 3u64
+    assert r.workspace.projects[1].name == "Notes"
+    assert r.spawns.is_empty()
+    let (w, _, _) = session()
+    let names = start_projects(w)
+    assert names.len() == 3u64 && names[1].folder == "/srv/example.com"
+}
+
+test "scrollback is read back by the old id and pruned with its terminals" {
+    provide { std.sys.MemFs } {
+        save(PATH, saved())?
+        save_history(HISTORY, 9u64, std.bytes.of_str("ls\nindex.html\n"))?
+        save_history(HISTORY, 20u64, std.bytes.of_str("pwd\n"))?
+        save_history(HISTORY, 30u64, std.bytes.of_str("gone\n"))?
+        assert load_history(HISTORY, 31u64).is_empty()
+        let r = open(PATH, HISTORY, .Terminals, 50u64, "/home/u")
+        assert r.spawns[1].history == std.bytes.of_str("ls\nindex.html\n")
+        assert r.spawns[0].history.is_empty()
+        assert r.spawns[3].history == std.bytes.of_str("pwd\n")
+        prune_history(HISTORY, [9u64])
+        assert load_history(HISTORY, 9u64).len() == 14u64
+        assert load_history(HISTORY, 20u64).is_empty()
+        prune_history(HISTORY, [])
+        assert load_history(HISTORY, 9u64).is_empty()
+    }
+}
+
+test "saving waits until changes have stopped for a moment" {
+    assert !save_due(5_000_000_000u64, .None)
+    assert !save_due(1_100_000_000u64, .Some(1_000_000_000u64))
+    assert save_due(1_200_000_000u64, .Some(1_000_000_000u64))
+    assert !save_due(500u64, .Some(1_000u64))
+}
+
+test "the file is found under the config home, else the home folder" {
+    assert config_path_in(.Some("/x/cfg"), .Some("/home/u")) == .Some("/x/cfg/vamp/projects.json")
+    assert config_path_in(.Some(""), .Some("/home/u")) == .Some("/home/u/.config/vamp/projects.json")
+    assert config_path_in(.None, .Some("/home/u")) == .Some("/home/u/.config/vamp/projects.json")
+    assert config_path_in(.None, .None) == .None
+    assert history_dir_in(.None, .Some("/home/u")) == .Some("/home/u/.local/share/vamp/history")
+    assert history_dir_in(.Some("/x/data"), .None) == .Some("/x/data/vamp/history")
+}
