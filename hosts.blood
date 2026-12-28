@@ -1,0 +1,829 @@
+namespace vamp.hosts
+
+/// A host to connect to. `target` is what follows `ssh`; `ssh_args` splits it into arguments.
+@derive(Eq, Show)
+pub struct Host {
+    pub name: str
+    pub target: str
+    /// The label of the source it came from, such as "Ansible ~/ansible".
+    pub source: str = ""
+    /// The groups it belongs to within its sources, such as "Ansible · web".
+    pub groups: Vec<str> = []
+}
+
+/// Somewhere to read hosts from, as an entry of the `hosts` setting describes it.
+@derive(Eq, Show)
+pub enum Source {
+    SshConfig
+    KnownHosts
+    /// A folder with its own `ansible.cfg`, an inventory, or `""` for Ansible's own default.
+    Ansible(str)
+    /// A folder whose state to show, a state file, or `""` for the current folder.
+    Terraform(str)
+    Tailscale
+    NetBird
+    Coder
+    Command { name: str, command: str }
+}
+
+/// What came of reading one source: its hosts, or why there are none.
+@derive(Eq, Show)
+pub struct Report {
+    pub label: str
+    pub hosts: Vec<Host> = []
+    pub error: Option<str> = .None
+}
+
+/// Peers cannot be listed because the VPN is not up.
+@derive(Copy)
+pub struct NotConnected {}
+
+const TIMEOUT_NS: u64 = 10_000_000_000u64
+const MAX_INCLUDE_DEPTH: u64 = 16u64
+const MAX_COMPLAINT: u64 = 200u64
+
+const TERRAFORM_SERVERS: [str; 26] = [
+    "aws_instance", "aws_lightsail_instance", "aws_spot_instance_request", "azurerm_linux_virtual_machine",
+    "civo_instance", "digitalocean_droplet", "equinix_metal_device", "exoscale_compute_instance",
+    "google_compute_instance", "hcloud_server", "incus_instance", "katapult_virtual_machine", "libvirt_domain",
+    "linode_instance", "lxd_instance", "oci_core_instance", "openstack_compute_instance_v2", "proxmox_lxc",
+    "proxmox_virtual_environment_container", "proxmox_virtual_environment_vm", "proxmox_vm_qemu",
+    "scaleway_instance_server", "upcloud_server", "vsphere_virtual_machine", "vultr_bare_metal_server",
+    "vultr_instance",
+]
+
+// From the most public address a provider records to the least.
+const ADDRESS_KEYS: [str; 22] = [
+    "fqdn", "public_ip", "public_ip_address", "access_public_ipv4", "ipv4_address", "access_ip_v4",
+    "default_ipv4_address", "default_ip_address", "main_ip", "ip_address", "public_ips", "ip_addresses",
+    "ipv4_addresses", "network_interface", "access_config", "nat_ip", "address", "addresses", "network_ip",
+    "private_ip", "private_ip_address", "ipv6_address",
+]
+
+/// Reads one entry of the `hosts` setting, such as `{ "from": "ansible", "path": "~/ansible" }`.
+pub fn Source.from_json(v: std.json.Value) -> Option<Source> {
+    let path = text_at(v, "path")
+    match text_at(v, "from") {
+        "ssh-config" => .Some(.SshConfig)
+        "known-hosts" => .Some(.KnownHosts)
+        "ansible" => .Some(.Ansible(path))
+        "terraform" => .Some(.Terraform(path))
+        "tailscale" => .Some(.Tailscale)
+        "netbird" => .Some(.NetBird)
+        "coder" => .Some(.Coder)
+        "command" => {
+            let name = text_at(v, "name")
+            let command = text_at(v, "command")
+            if name.is_empty() || command.trim().is_empty() { .None } else { .Some(.Command { name, command }) }
+        }
+        _ => .None
+    }
+}
+
+/// What the source is called in the settings and in lists of hosts.
+pub fn Source.label(s: Source) -> str {
+    match s {
+        .SshConfig => "SSH config"
+        .KnownHosts => "Known hosts"
+        .Ansible(path) => with_path("Ansible", path)
+        .Terraform(path) => with_path("Terraform", path)
+        .Tailscale => "Tailscale"
+        .NetBird => "NetBird"
+        .Coder => "Coder"
+        .Command { name, .. } => name.clone()
+    }
+}
+
+priv fn with_path(name: str, path: str) -> str {
+    if path.is_empty() { name.clone() } else { "$name $path" }
+}
+
+/// What came of a source, such as "8 hosts", or what went wrong.
+pub fn Report.status(r: Report) -> str {
+    if r.error is .Some(e) { return e.clone() }
+    if r.hosts.len() == 1 { "1 host" } else { "${r.hosts.len()} hosts" }
+}
+
+/// Where the host was found, as lists show it: its first group, or else its source.
+pub fn Host.origin(h: Host) -> str {
+    if h.groups.get_view(0) is .Some(g) { g.to_owned() } else { h.source.clone() }
+}
+
+/// Whether a `markedHosts` entry names the host: its target, one of its groups or its source.
+pub fn Host.is_marked(h: Host, marked: [str]) -> bool {
+    for m in marked {
+        if m == h.target || m == h.source || h.groups.contains(m) { return true }
+    }
+    false
+}
+
+/// The arguments that `target` stands for, without `ssh` itself. Double quotes group words.
+pub fn ssh_args(target: str) -> Vec<str> { words(target) }
+
+/// Reads `host`, `user@host` or `user@host:port`, as someone would type it.
+pub fn parse_target(text: str) -> Option<Host> {
+    let t = text.trim()
+    let user = ""
+    let rest = t.clone()
+    if cut(t, "@") is .Some(p) {
+        user = p.before
+        rest = p.after
+        if user.is_empty() || user.contains(":") { return .None }
+    }
+    let address = rest.clone()
+    let port = 0u64
+    if cut(rest, ":") is .Some(p) {
+        address = p.before
+        let digits = p.after
+        if digits.is_empty() || digits.len() > 5 || !all_digits(digits) { return .None }
+        port = std.num.parse_u64(digits) ?? 0u64
+        if port > 65535 { return .None }
+    }
+    if address.contains("@") { return .None }
+    let target = target_for(address, user, port)?
+    .Some(Host { name: address, target })
+}
+
+/// Lists of hosts in order, without repeats: the first host of a name wins, and gains the groups
+/// and sources of the later ones.
+pub fn merge(reports: [Report]) -> Vec<Host> {
+    let out: Vec<Host> = []
+    let seen: Map<str, u64> = Map.new()
+    for r in reports {
+        for h in r.hosts {
+            if seen.lookup(h.name) is .Some(i) {
+                add_group(mut out[i], h.source)
+                for g in h.groups { add_group(mut out[i], g) }
+                continue
+            }
+            seen.insert(h.name.clone(), out.len())
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+priv fn add_group(mut h: Host, group: str) {
+    if !group.is_empty() && group != h.source && !h.groups.contains(group) { h.groups.push(group.clone()) }
+}
+
+// Names reach a command line, so anything unusual is left out.
+priv fn is_safe(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let ok = std.text.is_ascii_alnum(c) || c == '_' || (i > 0 && (c == '.' || c == ':' || c == '%' || c == '-'))
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn target_for(address: str, user: str, port: u64) -> Option<str> {
+    if !is_safe(address) || (!user.is_empty() && !is_safe(user)) { return .None }
+    let t = ""
+    if port > 0 && port < 65536 { t.push("-p $port ") }
+    if !user.is_empty() { t.push("$user@") }
+    t.push(address)
+    .Some(t)
+}
+
+priv fn cut(s: str, sep: str) -> Option<std.text.Pair> { (try std.text.split_once(s, sep)).ok() }
+
+priv fn first_label(name: str) -> str {
+    if cut(name, ".") is .Some(p) { p.before } else { name.clone() }
+}
+
+// Splits a line into words as ssh does: whitespace separates them, double quotes keep spaces
+// inside one, and a word starting with `#` begins a comment.
+priv fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    let n = line.len()
+    loop {
+        while i < n && std.text.is_ascii_space(line.byte(i)) { i += 1 }
+        if i >= n || line.byte(i) == '#' { break }
+        let word = ""
+        while i < n && !std.text.is_ascii_space(line.byte(i)) {
+            if line.byte(i) == '"' {
+                let end = line.find_from("\"", i + 1) ?? n
+                word.push(line[i + 1..end])
+                i = std.num.min(end + 1, n)
+            } else {
+                let start = i
+                while i < n && line.byte(i) != '"' && !std.text.is_ascii_space(line.byte(i)) { i += 1 }
+                word.push(line[start..i])
+            }
+        }
+        out.push(move word)
+    }
+    out
+}
+
+// `*` and `?` as in a file name pattern.
+priv fn glob_matches(pattern: str, name: str) -> bool {
+    let p = 0u64
+    let t = 0u64
+    let star: Option<u64> = .None
+    let resume = 0u64
+    while t < name.len() {
+        if p < pattern.len() && (pattern.byte(p) == '?' || pattern.byte(p) == name.byte(t)) {
+            p += 1
+            t += 1
+        } else if p < pattern.len() && pattern.byte(p) == '*' {
+            star = .Some(p)
+            p += 1
+            resume = t
+        } else if star is .Some(s) {
+            p = s + 1
+            resume += 1
+            t = resume
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+priv fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { let rest = path[2..].clone()
+        return std.path.join(home, rest) }
+    path.clone()
+}
+
+/// The hosts that an SSH config file and the files it includes name, leaving out patterns.
+/// Relative includes are found in `ssh_dir`, as ssh does for the user's own config.
+pub fn ssh_config_hosts(path: str, ssh_dir: str, home: str) -> Vec<Host> needs { std.sys.Fs } {
+    let out: Vec<Host> = []
+    read_ssh_config(path, ssh_dir, home, 0, mut out)
+    out
+}
+
+priv fn read_ssh_config(path: str, ssh_dir: str, home: str, depth: u64, mut out: Vec<Host>) needs { std.sys.Fs } {
+    if depth > MAX_INCLUDE_DEPTH { return }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for line in text.lines() {
+        let .Some(d) = directive(line) else { continue }
+        if d.0 == "host" {
+            for name in move d.1 {
+                if is_safe(name) { out.push(Host { name: name.clone(), target: move name }) }
+            }
+        } else if d.0 == "include" {
+            for pattern in d.1 {
+                let full = expand_home(pattern, home)
+                if !std.path.is_abs(full) { full = std.path.join(ssh_dir, full) }
+                for file in matching_files(full) { read_ssh_config(file, ssh_dir, home, depth + 1, mut out) }
+            }
+        }
+    }
+}
+
+// A keyword in lower case and its arguments. The keyword may be followed by `=` or by spaces.
+priv fn directive(line: str) -> Option<(str, Vec<str>)> {
+    let n = line.len()
+    let i = 0u64
+    while i < n && std.text.is_ascii_space(line.byte(i)) { i += 1 }
+    let start = i
+    while i < n && (std.text.is_ascii_alnum(line.byte(i)) || line.byte(i) == '_') { i += 1 }
+    if i == start { return .None }
+    let keyword = std.text.ascii_lower_str(line[start..i].clone())
+    let j = i
+    while j < n && std.text.is_ascii_space(line.byte(j)) { j += 1 }
+    if j < n && line.byte(j) == '=' {
+        j += 1
+    } else if j == i {
+        return .None
+    }
+    .Some((keyword, words(line[j..])))
+}
+
+// The files a pattern names; only its last part may hold wildcards.
+priv fn matching_files(pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = std.path.parent(pattern) ?? "/"
+    let leaf = std.path.file_name(pattern) ?? ""
+    let out: Vec<str> = []
+    if !leaf.contains("*") && !leaf.contains("?") {
+        out.push(pattern.clone())
+        return out
+    }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if e.kind is .Dir || !glob_matches(leaf, e.name) { continue }
+        out.push(std.path.join(dir, e.name))
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+/// The hosts in a `known_hosts` file, apart from hashed names and bare addresses.
+pub fn known_hosts(text: str) -> Vec<Host> {
+    let out: Vec<Host> = []
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with("#") || line.starts_with("@") || line.starts_with("|") { continue }
+        let first = if cut(line, " ") is .Some(p) { p.before } else { line.clone() }
+        for entry in first.split(",") {
+            let name = entry.clone()
+            let port = 0u64
+            if entry.starts_with("[") && cut(entry[1..].clone(), "]:") is .Some(p) {
+                name = p.before
+                port = std.num.parse_u64(p.after) ?? 0u64
+            }
+            if is_address(name) { continue }
+            if target_for(name, "", port) is .Some(target) { out.push(Host { name, target }) }
+        }
+    }
+    out
+}
+
+priv fn is_address(name: str) -> bool {
+    if name.contains(":") { return true }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '.' && !std.text.is_ascii_digit(c) { return false }
+    }
+    true
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+priv fn number_at(v: std.json.Value, key: str) -> u64 {
+    let .Some(x) = v.get_view(key) else { return 0 }
+    if x.as_u64() is .Some(n) { return n }
+    std.num.parse_u64(x.as_str() ?? "") ?? 0u64
+}
+
+priv fn texts_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(.List { items }) {
+        for x in items.view_of() {
+            if x.as_str() is .Some(s) { out.push(s) }
+        }
+    }
+    out
+}
+
+// A host with Ansible's variables for reaching it.
+priv fn with_variables(name: str, found: Option<view std.json.Value>) -> Option<Host> {
+    let vars = if found is .Some(v) { v.to_owned() } else { std.json.Value.Null }
+    let connection = text_at(vars, "ansible_connection")
+    if !connection.is_empty() && !connection.contains("ssh") && connection != "smart" { return .None }
+    let address = text_at(vars, "ansible_host")
+    if address.is_empty() { address = name.clone() }
+    let target = target_for(address, text_at(vars, "ansible_user"), number_at(vars, "ansible_port"))?
+    .Some(Host { name: name.clone(), target })
+}
+
+/// The hosts in what `ansible-inventory --list` prints, each in its groups and every group
+/// that contains them.
+pub fn ansible_hosts(json: str) -> Vec<Host> fails { std.json.Bad } {
+    let root = std.json.Value.parse(json)?
+    let out: Vec<Host> = []
+    let .Object { keys, values } = root else { return out }
+    let parents: Map<str, Vec<str>> = Map.new()
+    for i in 0..keys.len() {
+        for child in texts_at(values[i], "children") {
+            let list = parents.lookup(child) ?? []
+            list.push(keys[i].clone())
+            parents.insert(child.clone(), move list)
+        }
+    }
+    let groups: Map<str, Vec<str>> = Map.new()
+    let names: Vec<str> = []
+    for i in 0..keys.len() {
+        if keys[i] == "_meta" { continue }
+        for host in texts_at(values[i], "hosts") {
+            let all = groups.lookup(host) ?? []
+            if all.is_empty() { names.push(host.clone()) }
+            let next: Vec<str> = [keys[i].clone()]
+            let k = 0u64
+            while k < next.len() {
+                let group = next[k].clone()
+                k += 1
+                if all.contains(group) { continue }
+                for p in parents.lookup(group) ?? [] { next.push(p.clone()) }
+                all.push(move group)
+            }
+            groups.insert(host.clone(), move all)
+        }
+    }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    let hostvars = root.get_view("_meta")
+    for name in names {
+        let vars: Option<view std.json.Value> = .None
+        if hostvars is .Some(meta) && meta.get_view("hostvars") is .Some(hv) { vars = hv.get_view(name) }
+        let .Some(host) = with_variables(name, vars) else { continue }
+        for g in groups.lookup(name) ?? [] {
+            if g != "all" && g != "ungrouped" { host.groups.push("Ansible · $g") }
+        }
+        out.push(move host)
+    }
+    out
+}
+
+// An address another machine can use, without the size of its network.
+priv fn reachable(text: str) -> str {
+    let address = if cut(text, "/") is .Some(p) { p.before } else { text.clone() }
+    let ip = std.sys.IpAddr.parse(address) catch {
+        std.Malformed { .. } => return if address.contains(".") { address } else { "" }
+    }
+    match ip {
+        .V4(ip) => {
+            let o = ip.octets()
+            if o[0] == 127 || (o[0] == 169 && o[1] == 254) { "" } else { address }
+        }
+        .V6(ip) => {
+            let o = ip.octets()
+            let loopback = ip.hi == 0 && ip.lo == 1
+            if loopback || (o[0] == 0xfe && (o[1] & 0xc0) == 0x80) { "" } else { address }
+        }
+    }
+}
+
+priv fn address_in(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => reachable(value)
+        .List { items } => {
+            for x in items.view_of() {
+                let a = address_in(x)
+                if !a.is_empty() { return a }
+            }
+            ""
+        }
+        .Object { .. } => {
+            for key in ADDRESS_KEYS {
+                if v.get_view(key) is .Some(x) {
+                    let a = address_in(x)
+                    if !a.is_empty() { return a }
+                }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+priv fn index_text(v: Option<view std.json.Value>) -> str {
+    match v {
+        .Some(.Str { value }) => value.clone()
+        .Some(.Number { value }) => value.text.clone()
+        _ => ""
+    }
+}
+
+priv fn is_server(kind: str) -> bool {
+    for t in TERRAFORM_SERVERS {
+        if t == kind { return true }
+    }
+    false
+}
+
+// One resource instance: its kind, the name and index Terraform gives it, and its attributes.
+priv fn terraform_host(kind: str, resource: str, index: str, attrs: std.json.Value, mut out: Vec<Host>) {
+    if kind == "ansible_host" {
+        let .Some(host) = with_variables(text_at(attrs, "name"), attrs.get_view("variables")) else { return }
+        for g in texts_at(attrs, "groups") { host.groups.push("Terraform · $g") }
+        out.push(move host)
+        return
+    }
+    if !is_server(kind) { return }
+    let name = ""
+    for key in ["name", "hostname", "label", "display_name"] {
+        if name.is_empty() { name = text_at(attrs, key) }
+    }
+    if name.is_empty() && attrs.get_view("tags") is .Some(tags) { name = text_at(tags, "Name") }
+    if name.is_empty() { name = if index.is_empty() { resource.clone() } else { "$resource-$index" } }
+    if target_for(address_in(attrs), "", 0) is .Some(target) { out.push(Host { name, target }) }
+}
+
+/// The servers in Terraform or OpenTofu state, either a state file or what `show -json` prints.
+/// Only names and addresses are kept: state can hold secrets.
+pub fn terraform_hosts(json: str) -> Vec<Host> fails { std.json.Bad } {
+    let root = std.json.Value.parse(json)?
+    let out: Vec<Host> = []
+    if root.get_view("resources") is .Some(.List { items }) {
+        for r in items.view_of() {
+            if text_at(r, "mode") != "managed" { continue }
+            let kind = text_at(r, "type")
+            let name = text_at(r, "name")
+            if r.get_view("instances") is .Some(.List { items: instances }) {
+                for inst in instances.view_of() {
+                    let index = index_text(inst.get_view("index_key"))
+                    if inst.get_view("attributes") is .Some(attrs) { terraform_host(kind, name, index, attrs, mut out) }
+                }
+            }
+        }
+    }
+    if root.get_view("values") is .Some(values) && values.get_view("root_module") is .Some(m) {
+        shown_module(m, mut out)
+    }
+    out
+}
+
+priv fn shown_module(m: std.json.Value, mut out: Vec<Host>) {
+    if m.get_view("resources") is .Some(.List { items }) {
+        for r in items.view_of() {
+            if text_at(r, "mode") != "managed" { continue }
+            let index = index_text(r.get_view("index"))
+            if r.get_view("values") is .Some(attrs) { terraform_host(text_at(r, "type"), text_at(r, "name"), index, attrs, mut out) }
+        }
+    }
+    if m.get_view("child_modules") is .Some(.List { items }) {
+        for child in items.view_of() { shown_module(child, mut out) }
+    }
+}
+
+/// Every device in what `tailscale status --json` prints apart from phones and Mullvad's exit nodes.
+pub fn tailscale_hosts(json: str) -> Vec<Host> fails { std.json.Bad, NotConnected } {
+    let root = std.json.Value.parse(json)?
+    if text_at(root, "BackendState") != "Running" { fail NotConnected {} }
+    let named = if root.get_view("CurrentTailnet") is .Some(t) && t.get_view("MagicDNSEnabled") is .Some(m) {
+        m.as_bool() ?? false
+    } else {
+        false
+    }
+    let out: Vec<Host> = []
+    let .Some(.Object { values: peers, .. }) = root.get_view("Peer") else { return out }
+    for peer in peers.view_of() {
+        let system = std.text.ascii_lower_str(text_at(peer, "OS"))
+        let dns = text_at(peer, "DNSName")
+        if dns.ends_with(".") { dns = dns[..dns.len() - 1].clone() }
+        if system == "ios" || system == "android" || system == "tvos" || dns.ends_with(".mullvad.ts.net") { continue }
+        let address = if named && !dns.is_empty() { dns.clone() } else { texts_at(peer, "TailscaleIPs").get_cloned(0) ?? "" }
+        let .Some(target) = target_for(address, "", 0) else { continue }
+        let name = if dns.is_empty() { text_at(peer, "HostName") } else { first_label(dns) }
+        let host = Host { name, target }
+        for tag in texts_at(peer, "Tags") {
+            let label = if cut(tag, ":") is .Some(p) { p.after } else { "" }
+            host.groups.push("Tailscale · $label")
+        }
+        out.push(move host)
+    }
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+/// Every peer in what `netbird status --json` prints.
+pub fn netbird_hosts(json: str) -> Vec<Host> fails { NotConnected } {
+    let root = std.json.Value.parse(json) catch { std.json.Bad { .. } => fail NotConnected {} }
+    if !root.is_object() { fail NotConnected {} }
+    let out: Vec<Host> = []
+    let .Some(peers) = root.get_view("peers") else { return out }
+    let .Some(.List { items }) = peers.get_view("details") else { return out }
+    for peer in items.view_of() {
+        let fqdn = text_at(peer, "fqdn")
+        let ip = text_at(peer, "netbirdIp")
+        let address = if !fqdn.is_empty() { fqdn.clone() } else if cut(ip, "/") is .Some(p) { p.before } else { ip }
+        let .Some(target) = target_for(address, "", 0) else { continue }
+        let name = if fqdn.is_empty() { target.clone() } else { first_label(fqdn) }
+        out.push(Host { name, target })
+    }
+    out
+}
+
+/// The workspaces in what `coder list --output json` prints, reached the way `coder config-ssh`
+/// sets up: Coder's own tunnel proves who is at the far end.
+pub fn coder_hosts(json: str) -> Vec<Host> fails { std.json.Bad } {
+    let root = std.json.Value.parse(json)?
+    let out: Vec<Host> = []
+    let .List { items } = root else { return out }
+    for w in items.view_of() {
+        let name = text_at(w, "name")
+        let owner = text_at(w, "owner_name")
+        if !is_safe(name) || !is_safe(owner) { continue }
+        let target = "-o \"ProxyCommand=coder ssh --stdio $owner/$name\" -o ConnectTimeout=0 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR coder.$name"
+        out.push(Host { name, target })
+    }
+    out
+}
+
+/// What a command prints: a dynamic Ansible inventory, or one `user@host:port` on each line with
+/// a name after it if you like.
+pub fn command_hosts(output: str) -> Vec<Host> fails { std.json.Bad } {
+    if output.trim().starts_with("{") {
+        let hosts = ansible_hosts(output)?
+        for h in mut hosts { h.groups.clear() }
+        return hosts
+    }
+    let out: Vec<Host> = []
+    for line in output.lines() {
+        let parts = std.text.split_whitespace(line)
+        let .Some(first) = parts.get_view(0) else { continue }
+        if first.starts_with("#") { continue }
+        let .Some(host) = parse_target(first) else { continue }
+        if parts.len() > 1 { host.name = std.text.join(parts.slice(1, parts.len()), " ") }
+        out.push(move host)
+    }
+    out
+}
+
+// What to do for one source: done already, or a program to run.
+priv enum Step {
+    Done(Report)
+    Run(std.sys.Command)
+}
+
+/// Reads every source, running the programs side by side, each for at most a few seconds.
+pub fn read_all(sources: [Source]) -> Vec<Report> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let home = std.sys.home_dir() ?? ""
+    let steps: Vec<Step> = []
+    let commands: Vec<std.sys.Command> = []
+    for s in sources {
+        let step = plan(s, home)
+        if step is .Run(c) { commands.push(c.clone()) }
+        steps.push(move step)
+    }
+    let outputs = std.sys.run_capture_batch(commands, std.num.max(commands.len(), 1)) catch {
+        std.sys.IoError { kind, .. } => {
+            let failed: Vec<std.sys.BytesOutput> = []
+            for _ in 0..commands.len() {
+                failed.push(std.sys.BytesOutput { status: .Unknown, stdout: [], spawn: .Some(std.sys.IoError { kind, path: "" }) })
+            }
+            failed
+        }
+    }
+    let reports: Vec<Report> = []
+    let next = 0u64
+    for i in 0..sources.len() {
+        let label = sources[i].label()
+        let report = match steps[i] {
+            .Done(r) => r.clone()
+            .Run(_) => {
+                next += 1
+                answer(sources[i], label, outputs[next - 1])
+            }
+        }
+        reports.push(stamped(move report, label))
+    }
+    reports
+}
+
+priv fn stamped(move r: Report, label: str) -> Report {
+    let hosts = merge([Report { label: label.clone(), hosts: move r.hosts }])
+    for h in mut hosts { h.source = label.clone() }
+    Report { label: label.clone(), hosts: move hosts, error: r.error }
+}
+
+priv fn done(move hosts: Vec<Host>) -> Step { .Done(Report { label: "", hosts: move hosts }) }
+
+priv fn failed(why: str) -> Step { .Done(Report { label: "", error: .Some(why.clone()) }) }
+
+priv fn run(c: Option<std.sys.Command>) -> Step {
+    if c is .Some(cmd) { .Run(cmd.clone()) } else { failed("Not installed") }
+}
+
+priv fn plan(s: Source, home: str) -> Step needs { std.sys.Fs, std.sys.Env } {
+    let ssh_dir = std.path.join(home, ".ssh")
+    match s {
+        .SshConfig => {
+            let file = std.path.join(ssh_dir, "config")
+            if !(std.sys.Fs.exists(file) ?? false) { return failed("Not found") }
+            done(ssh_config_hosts(file, ssh_dir, home))
+        }
+        .KnownHosts => {
+            let file = std.path.join(ssh_dir, "known_hosts")
+            if !(std.sys.Fs.exists(file) ?? false) { return failed("Not found") }
+            let text = std.sys.Fs.read_text(file) catch {
+                std.sys.IoError { kind, .. } => return failed(kind.message())
+                std.Malformed { .. } => return failed("Cannot be read")
+            }
+            done(known_hosts(text))
+        }
+        .Ansible(path) => {
+            let args: Vec<str> = ["--list"]
+            let cwd = ""
+            if !path.is_empty() {
+                let full = expand_home(path, home)
+                let .Ok(st) = try std.sys.Fs.stat(full) else { return failed("Not found") }
+                if st.kind is .Dir && (std.sys.Fs.exists(std.path.join(full, "ansible.cfg")) ?? false) {
+                    cwd = full
+                } else {
+                    // Anything but a folder with its own ansible.cfg is an inventory.
+                    args.push("-i")
+                    args.push(full.clone())
+                    cwd = std.path.parent(full) ?? ""
+                }
+            }
+            let .Some(c) = program(["ansible-inventory"], home, args) else { return failed("Not installed") }
+            c.cwd = cwd
+            .Run(c)
+        }
+        .Terraform(path) => {
+            let full = expand_home(path, home)
+            if !path.is_empty() {
+                let .Ok(st) = try std.sys.Fs.stat(full) else { return failed("Not found") }
+                if !(st.kind is .Dir) {
+                    let text = std.sys.Fs.read_text(full) catch {
+                        std.sys.IoError { kind, .. } => return failed(kind.message())
+                        std.Malformed { .. } => return failed("Cannot be read")
+                    }
+                    let hosts = terraform_hosts(text) catch { std.json.Bad { .. } => return failed("Cannot be read") }
+                    return done(move hosts)
+                }
+            }
+            let .Some(c) = program(terraform_programs(full, home), home, ["show", "-json"]) else { return failed("Not installed") }
+            c.cwd = full
+            .Run(c)
+        }
+        .Tailscale => run(program(["tailscale", "Tailscale"], home, ["status", "--json"]))
+        .NetBird => run(program(["netbird"], home, ["status", "--json"]))
+        .Coder => run(program(["coder"], home, ["list", "--output", "json"]))
+        .Command { command, .. } => {
+            let argv = words(command)
+            let .Some(first) = argv.get_cloned(0) else { return failed("Nothing to run") }
+            let .Some(c) = program([expand_home(first, home)], home, argv.slice(1, argv.len())) else { return failed("Not installed") }
+            .Run(c)
+        }
+    }
+}
+
+// The lock file says which of the two programs a folder belongs to.
+priv fn terraform_programs(folder: str, home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let lock = std.sys.Fs.read_text(std.path.join(folder, ".terraform.lock.hcl")) ?? ""
+    let has_terraform = locate(["terraform"], home) is .Some(_)
+    if has_terraform && lock.contains("registry.terraform.io") { ["terraform"] } else { ["tofu", "terraform"] }
+}
+
+// A command for the first of `names` that is installed.
+priv fn program(names: [str], home: str, args: [str]) -> Option<std.sys.Command> needs { std.sys.Fs, std.sys.Env } {
+    let path = locate(names, home)?
+    let c = std.sys.command(path)
+    for a in args { c.args.push(a.clone()) }
+    c.timeout_ns = TIMEOUT_NS
+    .Some(c)
+}
+
+// Apps started from the desktop often have a short PATH, so the usual places are tried as well.
+priv fn locate(names: [str], home: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let dirs = (std.sys.Env.var("PATH") ?? "").split(":")
+    dirs.push(std.path.join(home, ".local/bin"))
+    dirs.push("/opt/homebrew/bin")
+    dirs.push("/usr/local/bin")
+    dirs.push("/Applications/Tailscale.app/Contents/MacOS")
+    for name in names {
+        if name.contains("/") {
+            if std.sys.Fs.exists(name) ?? false { return .Some(name.clone()) }
+            continue
+        }
+        for d in dirs {
+            if d.is_empty() { continue }
+            let full = std.path.join(d, name)
+            if std.sys.Fs.exists(full) ?? false { return .Some(full) }
+        }
+    }
+    .None
+}
+
+// The first line of what a program complained of, kept short.
+priv fn complaint(stderr: [u8]) -> str {
+    for line in std.text.from_utf8_lossy(stderr).lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if t.len() <= MAX_COMPLAINT { return t }
+        return t[..t.floor_char_boundary(MAX_COMPLAINT)].clone()
+    }
+    ""
+}
+
+priv fn answer(s: Source, label: str, out: std.sys.BytesOutput) -> Report {
+    let report = Report { label: label.clone() }
+    if out.spawn is .Some(e) {
+        report.error = .Some(if e.kind is .NotFound { "Not installed" } else { e.kind.message() })
+        return report
+    }
+    if out.timed_out {
+        report.error = .Some("No answer after ${TIMEOUT_NS / 1_000_000_000} seconds")
+        return report
+    }
+    let why = complaint(out.stderr)
+    if !(out.status is .Code { code: 0 }) {
+        report.error = .Some(if why.is_empty() { "Cannot be read" } else { why })
+        return report
+    }
+    let text = std.text.from_utf8_lossy(out.stdout)
+    let hosts = try {
+        match s {
+            .Ansible(_) => ansible_hosts(text)?
+            .Terraform(_) => terraform_hosts(text)?
+            .Tailscale => tailscale_hosts(text)?
+            .NetBird => netbird_hosts(text)?
+            .Coder => coder_hosts(text)?
+            _ => command_hosts(text)?
+        }
+    } catch {
+        std.json.Bad { .. } => return Report { label: label.clone(), error: .Some("Cannot be read") }
+        NotConnected { .. } => return Report { label: label.clone(), error: .Some("Not connected") }
+    }
+    // Ansible calls an inventory that it cannot read empty.
+    if hosts.is_empty() && !why.is_empty() { report.error = .Some(why) } else { report.hosts = move hosts }
+    report
+}

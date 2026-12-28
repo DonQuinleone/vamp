@@ -1,0 +1,282 @@
+namespace vamp.hosts
+
+priv fn names(hosts: Vec<Host>) -> Vec<str> { [h.name.clone() for h in hosts] }
+
+priv fn targets(hosts: Vec<Host>) -> Vec<str> { [h.target.clone() for h in hosts] }
+
+test "typed targets keep the user and the port" {
+    let h = parse_target(" admin@web1.example.com:2222 ") ?? Host { name: "", target: "" }
+    assert h.name == "web1.example.com"
+    assert h.target == "-p 2222 admin@web1.example.com"
+    assert (parse_target("admin@web1.example.com") ?? Host { name: "", target: "" }).target == "admin@web1.example.com"
+    assert (parse_target("web1") ?? Host { name: "", target: "" }).target == "web1"
+}
+
+test "typed targets refuse what ssh would misread" {
+    for bad in ["", "@web1", "a@b@web1", "web1:", "web1:99999", "web1:123456", "web1:22a", "web1;reboot", "-oProxyCommand=x", "us er@web1"] {
+        assert parse_target(bad) is .None
+    }
+}
+
+test "targets split into ssh arguments with quotes kept together" {
+    let hosts = coder_hosts("""
+        [{ "name": "dev", "owner_name": "alice" }]
+        """)?
+    let args = ssh_args(hosts[0].target)
+    assert args[0] == "-o"
+    assert args[1] == "ProxyCommand=coder ssh --stdio alice/dev"
+    assert args[args.len() - 1] == "coder.dev"
+}
+
+test "known hosts leave out hashed names, markers and bare addresses" {
+    let text = """
+        # a comment
+        web1.example.com,192.0.2.10 ssh-ed25519 AAAA
+        |1|c2FsdA==|aGFzaA== ssh-ed25519 AAAA
+        @cert-authority *.example.com ssh-ed25519 AAAA
+        [git.example.com]:2222,[198.51.100.7]:2222 ssh-rsa AAAA
+        2001:db8::1 ssh-ed25519 AAAA
+        bad$(name) ssh-ed25519 AAAA
+
+        db.example.com ecdsa-sha2-nistp256 AAAA
+        """
+    let hosts = known_hosts(text)
+    assert names(hosts) == ["web1.example.com", "git.example.com", "db.example.com"]
+    assert hosts[1].target == "-p 2222 git.example.com"
+}
+
+test "ssh config reads includes and leaves out patterns" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u/.ssh/conf.d")?
+        std.sys.Fs.make_dir_all("/home/u/extra")?
+        std.sys.write_text("/home/u/.ssh/config", """
+            # Host commented.example.com
+            Host web1 web2.example.com
+                User admin
+            Host *.internal !secret db?
+            Host="quoted.example.com"
+            HostName ignored.example.com
+            Include conf.d/*.conf ~/extra/more
+            Match host x
+            """)?
+        std.sys.write_text("/home/u/.ssh/conf.d/b.conf", "Host bravo\n")?
+        std.sys.write_text("/home/u/.ssh/conf.d/a.conf", "host alpha\nInclude config\n")?
+        std.sys.write_text("/home/u/.ssh/conf.d/c.txt", "Host skipped\n")?
+        std.sys.write_text("/home/u/extra/more", "  HOST   charlie # trailing comment\n")?
+        let hosts = ssh_config_hosts("/home/u/.ssh/config", "/home/u/.ssh", "/home/u")
+        let first = names(hosts.slice(0, 6))
+        assert first == ["web1", "web2.example.com", "quoted.example.com", "alpha", "web1", "web2.example.com"]
+        assert hosts.len() > 6
+        let unique = merge([Report { label: "SSH config", hosts: move hosts }])
+        assert names(unique) == ["web1", "web2.example.com", "quoted.example.com", "alpha", "bravo", "charlie"]
+    }
+}
+
+test "glob patterns match file names" {
+    assert glob_matches("*.conf", "a.conf")
+    assert glob_matches("h?st*", "host-1")
+    assert !glob_matches("*.conf", "a.conf.bak")
+    assert glob_matches("*", ".hidden")
+    assert !glob_matches("a?", "a")
+}
+
+test "ansible hosts carry every group that contains them" {
+    let json = """
+        {
+          "_meta": { "hostvars": {
+            "web1": { "ansible_host": "192.0.2.11", "ansible_user": "deploy", "ansible_port": 2222 },
+            "web2": { "ansible_port": "2200" },
+            "local": { "ansible_connection": "local" },
+            "router": { "ansible_connection": "community.network.network_cli" },
+            "db1": { "ansible_connection": "ssh" }
+          } },
+          "all": { "children": ["ungrouped", "prod"] },
+          "prod": { "children": ["web"] },
+          "web": { "hosts": ["web2", "web1"] },
+          "ungrouped": { "hosts": ["db1", "local", "router"] }
+        }
+        """
+    let hosts = ansible_hosts(json)?
+    assert names(hosts) == ["db1", "web1", "web2"]
+    assert targets(hosts) == ["db1", "-p 2222 deploy@192.0.2.11", "-p 2200 web2"]
+    assert hosts[1].groups == ["Ansible · web", "Ansible · prod"]
+    assert hosts[0].groups.is_empty()
+}
+
+test "terraform state keeps the servers it knows, by their most public address" {
+    let json = """
+        { "version": 4, "resources": [
+          { "mode": "managed", "type": "aws_instance", "name": "web", "instances": [
+            { "index_key": 0, "attributes": { "tags": { "Name": "web-a" }, "public_ip": "", "private_ip": "198.51.100.4", "password_data": "s3cr3t" } },
+            { "index_key": 1, "attributes": { "public_ip": "203.0.113.9" } }
+          ] },
+          { "mode": "managed", "type": "hcloud_server", "name": "box", "instances": [
+            { "attributes": { "name": "box1", "ipv4_address": "127.0.0.1", "ipv6_address": "2001:db8::5/64" } }
+          ] },
+          { "mode": "managed", "type": "google_compute_instance", "name": "g", "instances": [
+            { "attributes": { "name": "g1", "network_interface": [ { "access_config": [ { "nat_ip": "192.0.2.50" } ], "network_ip": "10.0.0.2" } ] } }
+          ] },
+          { "mode": "managed", "type": "libvirt_domain", "name": "vm", "instances": [
+            { "attributes": { "name": "vm1", "network_interface": [ { "addresses": ["fe80::1", "169.254.0.3"] } ] } }
+          ] },
+          { "mode": "managed", "type": "ansible_host", "name": "a", "instances": [
+            { "attributes": { "name": "edge", "groups": ["edge", "prod"], "variables": { "ansible_host": "192.0.2.60", "ansible_user": "ops" } } }
+          ] },
+          { "mode": "data", "type": "aws_instance", "name": "lookup", "instances": [ { "attributes": { "public_ip": "192.0.2.70" } } ] },
+          { "mode": "managed", "type": "aws_security_group", "name": "sg", "instances": [ { "attributes": { "name": "sg", "public_ip": "192.0.2.80" } } ] }
+        ] }
+        """
+    let hosts = terraform_hosts(json)?
+    assert names(hosts) == ["web-a", "web-1", "box1", "g1", "edge"]
+    assert targets(hosts) == ["198.51.100.4", "203.0.113.9", "2001:db8::5", "192.0.2.50", "ops@192.0.2.60"]
+    assert hosts[4].groups == ["Terraform · edge", "Terraform · prod"]
+    for h in hosts { assert !h.target.contains("s3cr3t") }
+}
+
+test "terraform show output is read through its modules" {
+    let json = """
+        { "format_version": "1.0", "values": { "root_module": {
+          "resources": [ { "mode": "managed", "type": "digitalocean_droplet", "name": "d", "index": "blue", "values": { "ipv4_address": "203.0.113.20" } } ],
+          "child_modules": [ { "resources": [ { "mode": "managed", "type": "linode_instance", "name": "l", "values": { "label": "lin1", "ip_address": "192.0.2.21" } } ] } ]
+        } } }
+        """
+    let hosts = terraform_hosts(json)?
+    assert names(hosts) == ["d-blue", "lin1"]
+    assert targets(hosts) == ["203.0.113.20", "192.0.2.21"]
+    assert terraform_hosts("{\"format_version\": \"1.0\"}")?.is_empty()
+}
+
+test "tailscale lists computers by name, in order, without phones" {
+    let json = """
+        { "BackendState": "Running", "CurrentTailnet": { "MagicDNSEnabled": true }, "Peer": {
+          "k1": { "DNSName": "zeta.tail0000.ts.net.", "HostName": "Zeta", "OS": "linux", "TailscaleIPs": ["192.0.2.1"], "Tags": ["tag:server", "tag:prod"] },
+          "k2": { "DNSName": "phone.tail0000.ts.net.", "OS": "iOS", "TailscaleIPs": ["192.0.2.2"] },
+          "k3": { "DNSName": "alpha.tail0000.ts.net.", "OS": "macOS", "TailscaleIPs": ["192.0.2.3"] },
+          "k4": { "DNSName": "se-sto.mullvad.ts.net.", "OS": "linux", "TailscaleIPs": ["192.0.2.4"] },
+          "k5": { "DNSName": "", "HostName": "bare", "OS": "linux", "TailscaleIPs": ["192.0.2.5"] }
+        } }
+        """
+    let hosts = tailscale_hosts(json)?
+    assert names(hosts) == ["alpha", "bare", "zeta"]
+    assert targets(hosts) == ["alpha.tail0000.ts.net", "192.0.2.5", "zeta.tail0000.ts.net"]
+    assert hosts[2].groups == ["Tailscale · server", "Tailscale · prod"]
+}
+
+test "tailscale without MagicDNS uses addresses, and says when it is down" {
+    let json = """
+        { "BackendState": "Running", "Peer": { "k": { "DNSName": "box.tail0000.ts.net.", "OS": "linux", "TailscaleIPs": ["192.0.2.9"] } } }
+        """
+    assert targets(tailscale_hosts(json)?) == ["192.0.2.9"]
+    let down = false
+    let _: Vec<Host> = tailscale_hosts("{ \"BackendState\": \"Stopped\" }") catch {
+        NotConnected { .. } => {
+            down = true
+            []
+        }
+        _ => ?
+    }
+    assert down
+}
+
+test "netbird names peers by their first label" {
+    let json = """
+        { "peers": { "details": [
+          { "fqdn": "nas.netbird.example.com", "netbirdIp": "192.0.2.30/16" },
+          { "fqdn": "", "netbirdIp": "192.0.2.31/16" }
+        ] } }
+        """
+    let hosts = netbird_hosts(json)?
+    assert names(hosts) == ["nas", "192.0.2.31"]
+    assert targets(hosts) == ["nas.netbird.example.com", "192.0.2.31"]
+    let down = false
+    let _: Vec<Host> = netbird_hosts("not running") catch {
+        NotConnected { .. } => {
+            down = true
+            []
+        }
+    }
+    assert down
+}
+
+test "coder leaves out workspaces with unsafe names" {
+    let hosts = coder_hosts("""
+        [{ "name": "dev", "owner_name": "alice" }, { "name": "x;y", "owner_name": "bob" }, { "name": "ok", "owner_name": "" }]
+        """)?
+    assert names(hosts) == ["dev"]
+    assert hosts[0].target.ends_with(" coder.dev")
+}
+
+test "commands print one host on each line, with a name if they like" {
+    let out = """
+        # rack 1
+        admin@r1.example.com:2201 Rack one
+        r2.example.com
+        bad;host Name
+           ops@192.0.2.40    Spaced   name
+        """
+    let hosts = command_hosts(out)?
+    assert names(hosts) == ["Rack one", "r2.example.com", "Spaced name"]
+    assert targets(hosts) == ["-p 2201 admin@r1.example.com", "r2.example.com", "ops@192.0.2.40"]
+}
+
+test "commands may print a dynamic inventory, whose groups are dropped" {
+    let hosts = command_hosts("""
+        { "web": { "hosts": ["w1"] }, "_meta": { "hostvars": { "w1": { "ansible_host": "192.0.2.41" } } } }
+        """)?
+    assert targets(hosts) == ["192.0.2.41"]
+    assert hosts[0].groups.is_empty()
+}
+
+test "merge keeps the first host and gathers groups and sources" {
+    let a = Report { label: "Ansible", hosts: [Host { name: "web1", target: "192.0.2.1", source: "Ansible", groups: ["Ansible · web"] }] }
+    let b = Report { label: "Racks", hosts: [
+        Host { name: "web1", target: "198.51.100.1", source: "Racks", groups: ["Ansible · web", "Ansible · prod"] },
+        Host { name: "db1", target: "db1.example.com", source: "Racks" },
+    ] }
+    let all = merge([a, b])
+    assert names(all) == ["web1", "db1"]
+    assert all[0].target == "192.0.2.1"
+    assert all[0].groups == ["Ansible · web", "Racks", "Ansible · prod"]
+    assert all[0].is_marked(["Racks"])
+    assert all[0].is_marked(["Ansible · prod"])
+    assert all[1].is_marked(["db1.example.com"])
+    assert !all[1].is_marked(["Ansible · web", "db1"])
+    assert all[0].origin() == "Ansible · web"
+    assert all[1].origin() == "Racks"
+}
+
+test "settings entries become sources with labels" {
+    let entries = std.json.Value.parse("""
+        [{ "from": "ssh-config" }, { "from": "ansible", "path": "~/ansible" }, { "from": "terraform" },
+         { "from": "command", "name": "Racks", "command": "racks list --ssh" }, { "from": "command", "name": "Empty", "command": " " },
+         { "from": "carrier-pigeon" }]
+        """)?
+    let .List { items } = entries else { return }
+    let labels: Vec<str> = []
+    for e in items.view_of() {
+        if Source.from_json(e) is .Some(s) { labels.push(s.label()) }
+    }
+    assert labels == ["SSH config", "Ansible ~/ansible", "Terraform", "Racks"]
+}
+
+test "reading sources reports hosts and what went wrong" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PATH", "/nowhere")
+        std.sys.Fs.make_dir_all("/home/u/.ssh")?
+        std.sys.Fs.make_dir_all("/home/u/infra")?
+        std.sys.write_text("/home/u/.ssh/known_hosts", "web1.example.com ssh-ed25519 AAAA\nweb1.example.com ssh-rsa AAAA\n")?
+        std.sys.write_text("/home/u/infra/state.json", """
+            { "resources": [ { "mode": "managed", "type": "vultr_instance", "name": "v", "instances": [ { "attributes": { "label": "v1", "main_ip": "203.0.113.30" } } ] } ] }
+            """)?
+        std.sys.write_text("/home/u/infra/broken.json", "{")?
+        let reports = read_all([
+            .SshConfig, .KnownHosts, .Terraform("~/infra/state.json"), .Terraform("~/infra/broken.json"),
+            .Ansible("~/missing"), .Tailscale, .Command { name: "Racks", command: "racks list --ssh" },
+        ])
+        assert [r.status() for r in reports] == ["Not found", "1 host", "1 host", "Cannot be read", "Not found", "Not installed", "Not installed"]
+        assert reports[1].hosts[0].source == "Known hosts"
+        assert reports[2].hosts[0].source == "Terraform ~/infra/state.json"
+        assert reports[6].label == "Racks"
+    }
+}
