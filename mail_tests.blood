@@ -1,0 +1,15 @@
+namespace vamp
+
+test "bare and mailto addresses are offered as mailto links" {
+    assert mail_links("write to ada@example.com today") == ["mailto:ada@example.com"]
+    assert mail_links("<mailto:ada.l+ovelace@example.co.uk>") == ["mailto:ada.l+ovelace@example.co.uk"]
+}
+
+test "trailing punctuation is left out and several addresses are kept in order" {
+    assert mail_links("ada@example.com, bob@example.org.") == ["mailto:ada@example.com", "mailto:bob@example.org"]
+}
+
+test "things that are not addresses are ignored" {
+    assert mail_links("@mention and user@localhost and a @ b").len() == 0u64
+    assert mail_links("https://ada@example.com/path").len() == 0u64
+}

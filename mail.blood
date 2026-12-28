@@ -1,0 +1,42 @@
+namespace vamp
+
+priv fn local_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+        || b == 46u8 || b == 95u8 || b == 45u8 || b == 43u8
+}
+
+priv fn domain_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+        || b == 46u8 || b == 45u8
+}
+
+/// The `mailto:` and bare e-mail addresses in a line, in reading order, each as a mailto: URL.
+pub fn mail_links(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i = 0u64
+    while i < n {
+        if line.byte(i) != 64u8 {
+            i += 1u64
+            continue
+        }
+        let a = i
+        while a > 0u64 && local_byte(line.byte(a - 1u64)) {
+            a -= 1u64
+        }
+        let b = i + 1u64
+        while b < n && domain_byte(line.byte(b)) {
+            b += 1u64
+        }
+        while b > i + 1u64 && line.byte(b - 1u64) == 46u8 {
+            b -= 1u64
+        }
+        let domain = line[(i + 1u64)..b].clone()
+        let inside_url = a > 0u64 && line.byte(a - 1u64) == 47u8
+        if a < i && domain.contains(".") && !domain.starts_with(".") && !domain.starts_with("-") && !inside_url {
+            out.push("mailto:${line[a..b]}")
+        }
+        i = if b > i { b } else { i + 1u64 }
+    }
+    out
+}

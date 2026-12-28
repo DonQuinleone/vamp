@@ -1544,6 +1544,15 @@ fn link_items(app: App) -> Vec<Item> {
                 }
             }
         }
+        let mails = mail_links(lines[k])
+        let m = mails.len()
+        while m > 0 {
+            m -= 1u64
+            if !seen.contains(mails[m]) {
+                seen.push(mails[m].clone())
+                items.push(Item { label: mails[m].clone(), value: "link:${mails[m]}" })
+            }
+        }
     }
     items
 }
