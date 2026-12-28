@@ -79,6 +79,7 @@ pub struct App {
     pub saved_checked: u64 = 0u64
     pub restore_file: str = ""
     pub restore_readable: bool = true
+    pub keeper: Keeper = Keeper {}
     /// The secret a macro last copied, so it can be cleared from the clipboard.
     pub secret: str = ""
     pub secret_until: u64 = 0u64
@@ -191,6 +192,7 @@ pub fn run(opts: Options) -> u8 needs {
                 changed = true
             }
             keep_saved(mut app, false)
+            keep_history(mut app, false)
         }
         if !keys_pressed && std.sys.Clock.now() - started > KEYS_AFTER_NS {
             keys_pressed = true
@@ -224,6 +226,7 @@ pub fn run(opts: Options) -> u8 needs {
     }
     if app.measured {
         keep_saved(mut app, true)
+        keep_history(mut app, true)
     }
     if !app.secret.is_empty() {
         let _ = r.with_window(ui.app.MAIN) { mut sh => clear_secret(mut app, mut sh) }
@@ -1604,6 +1607,14 @@ fn current_saved(app: App) -> Saved {
     let sidebar = SavedSidebar { shown: app.sidebar, compact: app.compact, width: .Some(app.side_w) }
     let window = SavedWindow { w: app.window.w, h: app.window.h }
     snapshot(app.ws, app.terms, app.layouts, sidebar, .Some(window))
+}
+
+/// Saves what each terminal showed, for `opens` "terminals". A session file that could not be read is left alone.
+fn keep_history(mut app: App, at_once: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if !app.restore_readable {
+        return
+    }
+    app.keeper.keep(history_dir() ?? "", app.settings.opens == "terminals", app.terms, std.sys.Clock.now(), at_once)
 }
 
 /// Writes what is open when it has changed, at most once a second. A file that could not be read is left alone.

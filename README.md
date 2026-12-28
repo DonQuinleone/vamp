@@ -90,7 +90,7 @@ Settings live in `~/.config/vamp/settings.json`, or under `$XDG_CONFIG_HOME` if 
 }
 ```
 
-`opens` chooses what comes back at start-up: `home` for one terminal, `projects` for the projects alone, `terminals` for projects with their terminals and splits, or `chosen` for the `startProjects` you list. A macro's `then` is `copy`, `secret`, `type`, `here` to run the command in this terminal, or `open` to run it in a new one.
+`opens` chooses what comes back at start-up: `home` for one terminal, `projects` for the projects alone, `terminals` for projects with their terminals and splits, and what each showed, as plain text above the new prompt (up to 5,000 rows of scrollback, kept in `~/.local/share/vamp/history`, or under `$XDG_DATA_HOME`, readable only by you and deleted when a terminal closes or `opens` changes), or `chosen` for the `startProjects` you list. A macro's `then` is `copy`, `secret`, `type`, `here` to run the command in this terminal, or `open` to run it in a new one.
 
 ## Development
 
