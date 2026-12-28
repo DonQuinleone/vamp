@@ -88,3 +88,19 @@ pub fn Palette.backspace(mut p: Palette) {
     p.query = p.query[0..end].clone()
     p.selected = 0u64
 }
+
+/// Replaces the items, keeping the same item selected when it is still shown, so a list that
+/// grows while it is open does not move the selection under the user.
+pub fn Palette.replace_items(mut p: Palette, move items: Vec<Item>) {
+    let was = p.current()
+    p.items = move items
+    let .Some(it) = was else { return }
+    let shown = p.shown()
+    for k in 0..shown.len() {
+        if p.items[shown[k]].value == it.value && p.items[shown[k]].label == it.label {
+            p.selected = k
+            return
+        }
+    }
+    p.move_by(0i64)
+}
